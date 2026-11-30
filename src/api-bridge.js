@@ -390,6 +390,8 @@ function logMeta(req) {
       prompt_tokens: null,
       completion_tokens: null,
       total_tokens: null,
+      cached_tokens: null,
+      cached_write_tokens: null,
       error: '',
       streamInterrupted: false,
     };
@@ -408,6 +410,15 @@ function setLogUsage(req, usage) {
   m.completion_tokens = output;
   m.total_tokens = usage.total_tokens != null ? usage.total_tokens
     : (input != null && output != null ? input + output : null);
+  // 缓存命中/写入量只采信上游 usage：字段缺失记 null（页面显示 —），0 才是「测到未命中」。
+  const cachedRaw = (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens);
+  const cached = cachedRaw != null ? Number(cachedRaw)
+    : (usage.prompt_cache_hit_tokens != null ? Number(usage.prompt_cache_hit_tokens) : null);
+  const cachedWriteRaw = usage.prompt_cache_write_tokens != null
+    ? usage.prompt_cache_write_tokens : usage.cache_creation_input_tokens;
+  m.cached_tokens = (cached != null && Number.isFinite(cached)) ? cached : null;
+  m.cached_write_tokens = (cachedWriteRaw != null && Number.isFinite(Number(cachedWriteRaw)))
+    ? Number(cachedWriteRaw) : null;
 }
 
 // 错误摘要只留一层皮：压掉换行、截到 200 字，避免把上游整段响应塞进日志。
@@ -978,20 +989,65 @@ function sessionFingerprint(req, parsed) {
   const userText = contentToText(firstUser && firstUser.content) || '';
   // 隐私保护 (Issue #08 / US 50): 默认不保存、不记录会话首句摘要或聊天正文
   const label = '';
+  const pick = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 80) : null);
 
-  const hdr = req.headers['x-session-id'] || req.headers['x-conversation-id'] || req.headers['x-chat-id'];
+  // 1) 显式请求头（含 camelCase 变体）
+  const hdr = req.headers['x-session-id'] || req.headers['x-conversation-id']
+    || req.headers['x-chat-id'] || req.headers['x-conversationid'];
   if (hdr) return { id: String(hdr).slice(0, 80), explicit: true, label };
 
-  for (const f of ['session_id', 'conversation_id', 'chat_id']) {
-    if (typeof b[f] === 'string' && b[f].trim()) {
-      return { id: b[f].trim().slice(0, 80), explicit: true, label };
-    }
+  // 2) metadata.conversation_id / metadata.conversationId：部分 SDK 只发这里
+  const meta = (b.metadata && typeof b.metadata === 'object') ? b.metadata : null;
+  if (meta) {
+    const v = pick(meta.conversation_id) || pick(meta.conversationId);
+    if (v) return { id: v, explicit: true, label };
   }
 
+  // 3) 顶层会话字段：snake_case 与 camelCase 都认
+  for (const f of ['conversation_id', 'conversationId', 'session_id', 'sessionId', 'chat_id', 'chatId']) {
+    const v = pick(b[f]);
+    if (v) return { id: v, explicit: true, label };
+  }
+
+  // 4) 客户端把会话 ID 放在 prompt_cache_key 里（pi-ai 系客户端）
+  const pck = pick(b.prompt_cache_key);
+  if (pck) return { id: pck.slice(0, 80), explicit: true, label };
+
+  // 5) 指纹兜底：system 前 4096 字 + 首条 user 消息
   const sys = msgs.find((m) => m && m.role === 'system');
   const seed = (contentToText(sys && sys.content) || '').slice(0, 4096) + '\u0001' + userText;
   if (!seed.replace('\u0001', '').trim()) return { id: null, explicit: false, label };
   return { id: 'fp-' + crypto.createHash('sha1').update(seed).digest('hex').slice(0, 12), explicit: false, label };
+}
+
+// ---------------------------------------------------------------------------
+// 上游前缀缓存键（ADR-0025）
+// ---------------------------------------------------------------------------
+// 上游按 prompt_cache_key 复用提示前缀；键必须按账号硬隔离，跨账号复用一个键
+// 会命中对方缓存。客户端自带 key 时追加账号段而不是覆盖，保留其会话语义。
+const PROMPT_CACHE_INJECT = (process.env.PROMPT_CACHE_KEY_INJECT || '1') !== '0';
+
+function accountCacheSeg(accountId) {
+  const s = String(accountId || '-');
+  return s.length > 8 ? s.slice(0, 8) : s;
+}
+
+function buildPromptCacheKey(accountId, sessionKey) {
+  const acc = String(accountId || '-');
+  const sum = crypto.createHash('sha256').update(acc + '|' + String(sessionKey || '')).digest('hex').slice(0, 16);
+  return `awg-${accountCacheSeg(acc)}-${sum}`;
+}
+
+function injectPromptCacheKey(obj, accountId, sessionKey) {
+  if (!PROMPT_CACHE_INJECT || !obj || typeof obj !== 'object') return;
+  // 隔离段用完整 accountId：前 8 位可能撞车，只靠它不足以做到「跨账号绝不碰撞」。
+  const seg = String(accountId || '-');
+  if (typeof obj.prompt_cache_key === 'string' && obj.prompt_cache_key.trim()) {
+    // 客户端自带：追加账号段，绝不原样透传（多账号池下会跨账号命中）
+    if (!obj.prompt_cache_key.endsWith('|' + seg)) obj.prompt_cache_key = `${obj.prompt_cache_key}|${seg}`;
+    return;
+  }
+  obj.prompt_cache_key = buildPromptCacheKey(accountId, sessionKey);
 }
 
 function updateSession(sess, modelId, usage, keyName, keyId = null, accountId = null) {
@@ -1075,8 +1131,11 @@ function recordUsage(sessionId, modelId, usage, options = {}) {
   // 前缀缓存命中量：不同后端字段名不一样，两个都认
   const cached = (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens)
     || usage.prompt_cache_hit_tokens || 0;
+  // 缓存写：Anthropic 的 cache_creation_input_tokens / 部分上游的 prompt_cache_write_tokens
+  const cachedWrite = Number(usage.prompt_cache_write_tokens || usage.cache_creation_input_tokens || 0) || 0;
   STATE.tokens.input += it; STATE.tokens.output += ot; STATE.tokens.total += tt;
   STATE.tokens.cached = (STATE.tokens.cached || 0) + cached;
+  STATE.tokens.cachedWrite = (STATE.tokens.cachedWrite || 0) + cachedWrite;
   STATE.requests += 1;
 
   const mult = modelMultiplier(modelId);
@@ -1101,6 +1160,7 @@ function recordUsage(sessionId, modelId, usage, options = {}) {
     credits: cost,
     cacheHit: cached,
     cacheMiss: Math.max(0, it - cached),
+    cacheWrite: cachedWrite,
   });
 
   if (keyId) {
@@ -2167,6 +2227,10 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
     });
   }
 
+  // ADR-0025：为 direct 请求注入按「账号 + 会话」派生的上游前缀缓存键。
+  // 会话键用识别结果；无会话标识时传空串（不再用随机 id，否则每次请求都是新键、缓存恒 miss）。
+  injectPromptCacheKey(payloadObj, account.id, sess.id || '');
+
   const payload = JSON.stringify(payloadObj);
   const bodyBuf = Buffer.from(payload, 'utf8');
 
@@ -2551,8 +2615,39 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
       log('tool_calls merged: %d call(s)', calls.length);
     };
 
+    // 终帧已交付即收尾：客户端读到 [DONE] 后常立刻断开，onClientClose 会先销毁上游，
+    // upRes 'end' 不再触发；若把记账放在 end 里，上游已返回的 usage 会丢失（token 显示 —）。
+    let finalized = false;
+    const finalizeStreamSuccess = () => {
+      if (finalized || abandoned) return;
+      finalized = true;
+      settled = true;
+      if (!sawContent && !emittedToolCount) {
+        log('⚠ 空回复：上游既没给正文也没给工具调用（finish_reason=%s，思考 %d 字）',
+          lastFinish, reasoningText.length);
+      }
+      if (rawDump) {
+        dumpWrite(`${dumpId}-up.sse`, Buffer.concat(rawDump));
+        log('dump written: %s-{req.json,up.sse}', dumpId);
+      }
+      recordUsage(sessionId, logModel, usage, {
+        keyName,
+        sess,
+        keyId,
+        accountId: account.id,
+        latencyMs: Date.now() - attemptStartedAt,
+      });
+      logMeta(req).model = logModel;
+      setLogUsage(req, usage);
+      if (!res.writableEnded) res.end();
+      // 终帧已交付：上游剩余数据不再需要，主动关闭，避免连接与并发槽滞留。
+      try { if (upReq && !upReq.destroyed) upReq.destroy(); } catch (_) {}
+      log('direct stream done session=%s model=%s content=%s tools=%d reasoning=%d usage=%j',
+        sessionId, logModel, sawContent, emittedToolCount, reasoningText.length, usage);
+    };
+
     const handleBlock = (block) => {
-      if (abandoned) return;
+      if (abandoned || finalized) return;
       const dataLines = block.split('\n')
         .map((l) => l.trim())
         .filter((l) => l.startsWith('data:'))
@@ -2565,6 +2660,11 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
         emitToolCalls();
         write('data: [DONE]\n\n');
         sentDone = true;
+        // 终帧已交付客户端：即使上游连接尚未关闭、res.end() 尚未调用，
+        // 也不能把随后客户端的正常关闭记成 client_abort（见 emitRequestLog 的 close 判定）。
+        logMeta(req).downstreamComplete = true;
+        // 立即结束并记账：不要等 upRes 'end'，否则客户端先断会让 usage 丢失。
+        finalizeStreamSuccess();
         return;
       }
 
@@ -2730,27 +2830,8 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
       }
 
       emitToolCalls();
-      if (!sentDone) { write('data: [DONE]\n\n'); sentDone = true; }
-      if (!sawContent && !emittedToolCount) {
-        log('⚠ 空回复：上游既没给正文也没给工具调用（finish_reason=%s，思考 %d 字）',
-          lastFinish, reasoningText.length);
-      }
-      if (rawDump) {
-        dumpWrite(`${dumpId}-up.sse`, Buffer.concat(rawDump));
-        log('dump written: %s-{req.json,up.sse}', dumpId);
-      }
-      recordUsage(sessionId, logModel, usage, {
-        keyName,
-        sess,
-        keyId,
-        accountId: account.id,
-        latencyMs: Date.now() - attemptStartedAt,
-      });
-      logMeta(req).model = logModel;
-      setLogUsage(req, usage);
-      if (!res.writableEnded) res.end();
-      log('direct stream done session=%s model=%s content=%s tools=%d reasoning=%d usage=%j',
-        sessionId, logModel, sawContent, emittedToolCount, reasoningText.length, usage);
+      if (!sentDone) { write('data: [DONE]\n\n'); sentDone = true; logMeta(req).downstreamComplete = true; }
+      finalizeStreamSuccess();
     });
     upRes.on('error', (e) => {
       if (abandoned || settled) return;
@@ -4195,6 +4276,8 @@ async function handleRequest(req, res) {
       prompt_tokens: meta.prompt_tokens != null ? meta.prompt_tokens : null,
       completion_tokens: meta.completion_tokens != null ? meta.completion_tokens : null,
       total_tokens: meta.total_tokens != null ? meta.total_tokens : null,
+      cached_tokens: meta.cached_tokens != null ? meta.cached_tokens : null,
+      cached_write_tokens: meta.cached_write_tokens != null ? meta.cached_write_tokens : null,
       error: outcome === 'success' ? '' : (meta.error || ''),
     };
     accessLog(entry);
@@ -4207,7 +4290,14 @@ async function handleRequest(req, res) {
     }
   };
   res.on('finish', () => emitRequestLog(false));
-  res.on('close', () => emitRequestLog(!res.writableFinished));
+  res.on('close', () => {
+    const meta = req.__logMeta || {};
+    // 只有「响应既未 end、也未 flush 完成、且从未向下游交付终帧」才算客户端中途中断。
+    // SSE 场景：转发 [DONE] 后网关立即收尾，但客户端可能先断开，此时
+    // writableEnded/writableFinished 仍为 false；downstreamComplete 标记终帧已交付，
+    // 内容完整，不算中断。
+    emitRequestLog(!res.writableEnded && !res.writableFinished && !meta.downstreamComplete);
+  });
 
   const isHealth = (url === '/healthz' || url === '/status' || url === '/health');
   const isUi = PUBLIC_UI && (url === '/' || url === '/index.html');

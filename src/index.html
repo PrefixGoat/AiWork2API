@@ -874,8 +874,8 @@
           </div>
           <div style="overflow-x:auto">
             <table class="log-table">
-              <thead><tr><th>时间</th><th>账号</th><th>模型</th><th>结果</th><th>换号</th><th>token</th><th>耗时</th><th>状态</th><th>方法</th><th>路径</th><th>凭据</th><th>错误</th></tr></thead>
-              <tbody id="logRows"><tr><td colspan="12" class="note">加载中…</td></tr></tbody>
+              <thead><tr><th>时间</th><th>账号</th><th>模型</th><th>结果</th><th>换号</th><th>token</th><th>缓存</th><th>耗时</th><th>状态</th><th>方法</th><th>路径</th><th>凭据</th><th>错误</th></tr></thead>
+              <tbody id="logRows"><tr><td colspan="13" class="note">加载中…</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -1460,9 +1460,20 @@
     { key: 'attempts', label: '换号',
       cell: (e) => ({ text: String(Number(e.attempts) > 0 ? Number(e.attempts) : 0) }) },
     { key: 'tokens', label: 'token',
-      cell: (e) => ({ text: e.total_tokens != null
-        ? e.total_tokens + ' (' + (e.prompt_tokens != null ? e.prompt_tokens : '?') + '/' + (e.completion_tokens != null ? e.completion_tokens : '?') + ')'
-        : '—' }) },
+      cell: (e) => ({
+        text: e.total_tokens != null
+          ? e.total_tokens + ' (' + (e.prompt_tokens != null ? e.prompt_tokens : '?') + '/' + (e.completion_tokens != null ? e.completion_tokens : '?') + ')'
+          : '—',
+        title: e.total_tokens != null ? '总量（输入/输出）' : '上游未返回 usage',
+      }) },
+    { key: 'cached', label: '缓存',
+      cell: (e) => {
+        const known = e.cached_tokens != null && e.prompt_tokens != null;
+        return {
+          text: known ? e.cached_tokens + '/' + e.prompt_tokens : '—',
+          title: known ? '命中/输入' : '上游未返回 usage',
+        };
+      } },
     { key: 'ms', label: '耗时', cell: (e) => ({ text: e.ms != null ? e.ms + ' ms' : '—' }) },
     { key: 'status', label: '状态',
       cell: (e) => ({ text: String(e.status != null ? e.status : ''),

@@ -52,7 +52,7 @@ const MAX_DENSE_SERIES_SLOTS = 5000; // 超过这个槽位数时趋势只返回�
 const BUCKET_FIELDS = [
   'req', 'err', 'prompt', 'completion', 'total',
   'latency_sum', 'latency_samples', 'tps_sum', 'tps_samples',
-  'credits_sum', 'cache_hit', 'cache_miss',
+  'credits_sum', 'cache_hit', 'cache_miss', 'cache_write',
 ];
 
 function hourStart(at) {
@@ -125,6 +125,7 @@ function emptyAgg(trackRates = false) {
     tps_samples: 0,
     cache_hit: 0,
     cache_miss: 0,
+    cache_write: 0,
     buckets: 0,
     // 只有「按模型」一行需要收集出现过的倍率；其余分组不需要，也不该为每个桶建一个 Set。
     rates: trackRates ? new Set() : null,
@@ -142,8 +143,9 @@ function accumulate(agg, bucket) {
   agg.latency_samples += bucket.latency_samples;
   agg.tps_sum += bucket.tps_sum;
   agg.tps_samples += bucket.tps_samples;
-  agg.cache_hit += bucket.cache_hit;
-  agg.cache_miss += bucket.cache_miss;
+  agg.cache_hit += nonNegative(bucket.cache_hit);
+  agg.cache_miss += nonNegative(bucket.cache_miss);
+  agg.cache_write += nonNegative(bucket.cache_write);
   agg.buckets += 1;
   if (agg.rates) agg.rates.add(bucket.rate);
 }
@@ -159,6 +161,7 @@ function finalizeAgg(agg) {
     credits: round6(agg.credits_sum),
     cache_hit: agg.cache_hit,
     cache_miss: agg.cache_miss,
+    cache_write: agg.cache_write,
     cache_hit_rate: cacheTotal ? round6(agg.cache_hit / cacheTotal) : null,
     buckets: agg.buckets,
     // 均值一律「累计值 ÷ 样本数」：对每桶均值再平均会让样本多的桶被稀释。
@@ -284,6 +287,7 @@ class UsageRecorder {
     bucket.total += nonNegative(entry.totalTokens);
     bucket.cache_hit += nonNegative(entry.cacheHit);
     bucket.cache_miss += nonNegative(entry.cacheMiss);
+    bucket.cache_write += nonNegative(entry.cacheWrite);
 
     // 延迟/吞吐/消耗都是「累计值 + 样本数」：没有样本时平均值必须给 null，
     // 用 0 顶替会让「没有数据」和「测得 0」变成同一个数字。
