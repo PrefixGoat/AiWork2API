@@ -13,6 +13,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const cp = require('child_process');
@@ -25,10 +26,23 @@ process.on('exit', () => {
 const ADMIN_PASSWORD = 'TestUsageLedgerPass123!';
 const INV_KEY = 'sk-usage-ledger-client';
 const ROUTER_KEY = 'sk-router-ledger-0001';
-const PORT = 18400 + Math.floor(Math.random() * 200);
+let PORT = 0;
+
+function pickFreePort() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.unref();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const port = probe.address().port;
+      probe.close(() => resolve(port));
+    });
+  });
+}
 
 let routerServer = null;
 let gw = null;
+let slowShutdownArrived = false;
 let gwLogs = '';
 
 function json(res, status, body) {
@@ -64,14 +78,20 @@ function startRouter() {
         if (String(parsed.model || '').includes('boom')) {
           return json(res, 500, { error: { message: 'upstream exploded', type: 'server_error' } });
         }
-        return json(res, 200, {
+        const reply = () => json(res, 200, {
           id: 'chatcmpl-ledger-1',
           object: 'chat.completion',
           created: Math.floor(Date.now() / 1000),
           model: parsed.model,
           choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
+          usage: parsed.max_tokens === 42
+            ? { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, prompt_cache_hit_tokens: 40 }
+            : { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
         });
+        if (body.includes('slow-shutdown')) {
+          slowShutdownArrived = true;
+          setTimeout(reply, 300);
+        } else reply();
       });
       return;
     }
@@ -187,6 +207,7 @@ async function adminLogin() {
 }
 
 async function run() {
+  PORT = await pickFreePort();
   await startRouter();
   const routerBaseUrl = `http://127.0.0.1:${routerServer.address().port}`;
   const accDir = writeAccountState();
@@ -302,6 +323,126 @@ async function run() {
     assert.strictEqual(restored.status, 200, restored.text);
     assert.strictEqual(restored.json.requests, 2, '强杀重启后请求数必须还在');
     assert.strictEqual(restored.json.total_tokens, 20, '强杀重启后 token 必须还在');
+
+    // 同一把凭据的个人累计应不受会话淘汰、重启与展示名变更影响。
+    env.MAX_SESSIONS = '1';
+    const personal = async (headers = inv) => {
+      const r = await request('GET', '/api/usage', { headers });
+      assert.strictEqual(r.status, 200);
+      return r.json;
+    };
+    const chat = async (text, headers = inv) => {
+      const r = await request('POST', '/v1/chat/completions', {
+        headers, body: { model: 'deepseek-flash', messages: [{ role: 'user', content: text }], max_tokens: 42 },
+      });
+      assert.strictEqual(r.status, 200);
+    };
+    const localStats = async () => (await request('GET', '/api/dashboard', { headers: inv })).json.local;
+    const waitBuckets = async () => {
+      const expected = (await request('GET', '/api/usage/buckets?hours=24', { headers: inv })).json;
+      for (let i = 0; i < 200; i++) {
+        try {
+          const rows = JSON.parse(fs.readFileSync(env.USAGE_BUCKETS_PATH, 'utf8')).buckets || [];
+          const req = rows.reduce((n, r) => n + (r.req || 0), 0);
+          const total = rows.reduce((n, r) => n + (r.total || 0), 0);
+          if (req === expected.requests && total === expected.total_tokens) return;
+        } catch (_) { /* 尚未落盘 */ }
+        await new Promise(r => setTimeout(r, 25));
+      }
+      throw new Error('usage-buckets.json 未在预期时间内落盘');
+    };
+    const restart = async () => {
+      if (process.platform === 'win32') {
+        await waitPersisted(await localStats());
+        await waitBuckets();
+      }
+      await stopGateway('SIGTERM');
+      await startGateway(env);
+    };
+    const waitPersisted = async (expected) => {
+      let last = null;
+      for (let i = 0; i < 200; i++) {
+        try {
+          last = JSON.parse(fs.readFileSync(env.STATE_PATH, 'utf8'));
+          const t = last.tokens || {};
+          if (last.requests === expected.requests && t.total === expected.tokens.total
+              && t.input === expected.tokens.input && t.output === expected.tokens.output) return;
+        } catch (_) { /* 尚未落盘 */ }
+        await new Promise(r => setTimeout(r, 25));
+      }
+      throw new Error('usage-state.json 未在预期时间内落盘: ' + JSON.stringify({
+        expected, last: last && { requests: last.requests, tokens: last.tokens },
+      }));
+    };
+    assert.strictEqual((await personal()).requests, 0);
+    for (const text of ['hello', 'world', 'test']) await chat(text);
+    const before = await personal();
+    assert.deepStrictEqual(before.tokens, { input: 300, output: 30, total: 330, cached: 120 });
+    assert.strictEqual(before.requests, 3);
+    // 复制防抖落盘后的快照，验证未触发凭据文件保存时也能恢复。
+    await waitPersisted(await localStats());
+    await waitBuckets();
+    const snapshot = path.join(TMP_DIR, 'snapshot');
+    fs.cpSync(env.GATEWAY_DATA_DIR, snapshot, { recursive: true });
+    await stopGateway('SIGTERM');
+    await startGateway({ ...env, GATEWAY_DATA_DIR: snapshot,
+      STATE_PATH: path.join(snapshot, 'usage-state.json'),
+      USAGE_BUCKETS_PATH: path.join(snapshot, 'usage-buckets.json') });
+    const after = await personal();
+    assert.deepStrictEqual(after.tokens, before.tokens);
+    assert.strictEqual(after.requests, 3);
+    assert.strictEqual(after.spent, before.spent);
+    assert.deepStrictEqual(after.byModel['deepseek-flash'], { tokens: 330, requests: 3 });
+
+    await restart();
+    assert.deepStrictEqual((await personal()).tokens, before.tokens);
+    const management = await adminLogin();
+    const sibling = await request('POST', '/api/admin/keys', {
+      headers: management, body: { name: 'ledger-client', account_policy: { mode: 'all' } },
+    });
+    assert.strictEqual(sibling.status, 201);
+    const second = { Authorization: 'Bearer ' + sibling.json.key.token };
+    assert.strictEqual((await personal(second)).requests, 0);
+    const renamed = await request('PATCH', '/api/admin/keys/key-ledger-inv', {
+      headers: management, body: { name: 'renamed-client' },
+    });
+    assert.strictEqual(renamed.status, 200);
+    await chat('past-session-limit');
+    await chat('second-client', second);
+    await restart();
+    const evicted = await personal();
+    assert.strictEqual(evicted.requests, 4);
+    assert.strictEqual(evicted.byKey, undefined);
+    assert.deepStrictEqual(evicted.tokens, { input: 400, output: 40, total: 440, cached: 160 });
+    assert.deepStrictEqual(evicted.byModel['deepseek-flash'], { tokens: 440, requests: 4 });
+    assert.strictEqual((await personal(second)).requests, 1);
+    const lastAdmin = await adminLogin();
+    const history = await request('GET', '/api/usage/buckets', { headers: lastAdmin });
+    assert.strictEqual(history.json.requests, 7);
+    assert.strictEqual((await request('POST', '/api/local-stats/reset', { headers: lastAdmin, body: '{}' })).status, 200);
+    await restart();
+    assert.strictEqual((await personal()).requests, 0);
+    assert.strictEqual((await personal(second)).tokens.total, 0);
+    assert.strictEqual((await request('GET', '/api/usage/buckets', { headers: inv })).json.requests, 7);
+    await chat('after-reset');
+    assert.strictEqual((await personal()).tokens.total, 110);
+
+    if (process.platform === 'win32') {
+      console.log('  · 跳过 POSIX SIGTERM 收尾窗口自动化用例：Windows 强制终止，由 Linux 复验覆盖');
+    } else {
+      const beforeReq = (await personal()).requests;
+      const beforeBuckets = (await request('GET', '/api/usage/buckets?hours=24', { headers: inv })).json.requests;
+      slowShutdownArrived = false;
+      const pending = chat('slow-shutdown');
+      for (let i = 0; i < 200 && !slowShutdownArrived; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.ok(slowShutdownArrived, '慢请求应已到达模拟上游再发送 SIGTERM');
+      await stopGateway('SIGTERM');
+      await pending;
+      await startGateway(env);
+      assert.strictEqual((await personal()).requests, beforeReq + 1, '关停收尾期完成的请求应写回个人累计');
+      assert.strictEqual((await request('GET', '/api/usage/buckets?hours=24', { headers: inv })).json.requests,
+        beforeBuckets + 1, '关停收尾期完成的请求应落入账本');
+    }
 
     console.log('✓ [All Passed] 用量账本接线：成功/失败记账 + 管理口径读取 + 与本机统计隔离 + 强杀重启不丢');
   } finally {

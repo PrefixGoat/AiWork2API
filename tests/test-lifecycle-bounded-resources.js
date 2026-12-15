@@ -757,14 +757,14 @@ async function runTests() {
       });
 
       const wsRes = await testWsClient('/v1/responses', INV_KEY_1, (ws) => {
-        ws.sendJson({ type: 'response.create', model: 'deepseek-flash', input: 'round 1', stream: true });
+        ws.sendJson({ type: 'response.create', model: 'deepseek-flash', input: 'round 1', metadata: { conversation_id: 'ws-reuse' }, stream: true });
 
         // 观察首轮结束再发第二轮
         const checkInterval = setInterval(() => {
           const completedCount = ws.receivedFrames.filter((f) => f && f.type === 'response.completed').length;
           if (completedCount === 1) {
             clearInterval(checkInterval);
-            ws.sendJson({ type: 'response.create', model: 'deepseek-flash', input: 'round 2', stream: true });
+            ws.sendJson({ type: 'response.create', model: 'deepseek-flash', input: 'round 2', metadata: { conversation_id: 'ws-reuse' }, stream: true });
             setTimeout(() => ws.close(), 600);
           }
         }, 50);
@@ -772,7 +772,37 @@ async function runTests() {
 
       const completedCount = wsRes.receivedFrames.filter((f) => f && f.type === 'response.completed').length;
       assert.strictEqual(completedCount, 2, '同一 WebSocket 连接顺序复用两轮生成必须全部收到 response.completed');
+      const rounds = mockUpstream.getRecordedRequests('/v1/chat/completions');
+      assert.strictEqual(rounds.length, 2);
+      assert.ok(rounds[0].body.prompt_cache_key);
+      assert.strictEqual(rounds[1].body.prompt_cache_key, rounds[0].body.prompt_cache_key);
       console.log('  ✓ 4d: 同一 WebSocket 连接复用顺序执行两轮对话生成，生命周期与状态均完好');
+    }
+
+    // 4e: WS 也必须在上游字节切分、CRLF 下正确翻译正文与工具参数。
+    {
+      mockUpstream.clear();
+      mockUpstream.setHandler('/v1/chat/completions', (_, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const data = Buffer.from([
+          { content: '中文' },
+          { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'read', arguments: '{"file":"文件🙂"}' } }] },
+        ].map(delta => 'data: ' + JSON.stringify({ choices: [{ delta }] }) + '\r\n\r\n').join('') + 'data: [DONE]\r\n\r\n');
+        const i = data.indexOf('中') + 1;
+        const j = data.indexOf('🙂') + 2;
+        res.write(data.subarray(0, i));
+        setTimeout(() => res.write(data.subarray(i, j)), 15);
+        setTimeout(() => res.end(data.subarray(j)), 30);
+      });
+      const wsRes = await testWsClient('/v1/responses', INV_KEY_1, (ws) => {
+        ws.sendJson({ type: 'response.create', model: 'deepseek-flash', input: 'utf8', stream: true });
+        setTimeout(() => ws.close(), 600);
+      });
+      const frames = wsRes.receivedFrames;
+      assert.strictEqual(frames.filter(f => f.type === 'response.completed').length, 1);
+      assert.strictEqual(frames.find(f => f.type === 'response.output_text.delta').delta, '中文');
+      assert.deepStrictEqual(JSON.parse(frames.find(f => f.type === 'response.function_call_arguments.delta').delta), { file: '文件🙂' });
+      console.log('  ✓ 4e: WS 跨块 UTF-8 与 CRLF');
     }
 
     // =========================================================================

@@ -28,9 +28,9 @@ Claude Code 走 Anthropic 的 Messages 协议，端点是 `{ANTHROPIC_BASE_URL}/
 **别直接填 `claude-*`**：三套协议都不认没见过的模型名，未知模型一律 404，不会静默回落。而 Claude Code 会固定发 `claude-sonnet-4-5` 这类名字，得先处理一下：
 
 - 最省事：在 `~/.claude/settings.json` 的 `ANTHROPIC_MODEL` 里直接写网关的真实模型 ID
-- 想保留 `claude-*` 名字：在控制台「账号池」TAB 或 `accounts.json` 里配 `model_aliases`，把它映射到真实模型
+- 想保留 `claude-*` 名字：通过[管理接口或独立别名表](../api-reference.md#管理模型别名)配置别名，把它映射到真实模型
 
-早期版本曾把认不出的 `claude-*` 回落到 `ANTHROPIC_FALLBACK_MODEL`，这条已被 ADR-0003 废除；现在该变量只用于 `/api/fallback` 与仪表盘展示，不参与请求解析。模型匹配的完整规则见 [api-reference.md](../api-reference.md#模型名怎么填)。
+早期版本曾把认不出的 `claude-*` 回落到 `ANTHROPIC_FALLBACK_MODEL`，这条已被 ADR-0003 废除；现在该变量只用于 `/api/fallback`、仪表盘展示和生成接入配置时的模型选择，不参与请求解析。模型匹配的完整规则见 [api-reference.md](../api-reference.md#模型名怎么填)。
 
 模型名不是 Claude Code 认识的 `claude-*` 时，它可能警告「无法识别该模型，按 200k 上下文处理」，想消掉警告就设 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`。
 
@@ -80,4 +80,4 @@ claude -p "用 Read 工具读取 probe.txt，把内容原样告诉我"
 
 原因是自动路由每次可能把请求分到不同后端，而工具调用闭环需要**同一个后端持有会话状态**。网关不会替你偷偷换模型：上游返回 409 时，错误会被翻成「请把模型从 automodel 换成具体模型」的提示，客户端照着改一次就行。
 
-同样的限制也适用于 Codex。回落模型本身默认不用 `automodel`（`resolveFallbackModel()` 返回 `deepseek-flash` 或模型表首项）。
+同样的限制也适用于 Codex。接入配置首选模型默认不用 `automodel`（`resolveFallbackModel()` 返回 `deepseek-flash` 或模型表首项）。

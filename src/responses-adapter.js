@@ -22,8 +22,18 @@
  * 换来的是"任何对 chat 路径的修复自动对 Codex 生效"，不会出现两套逻辑走偏。
  */
 
-const { isObj, str, newId, createSink, readBody: readBodyShared, sendJson, sendError, getAllowedAccounts, extractMigrationFlags, isToolSearchType, emitConsumedTrace, dedupeJoin, unsupportedToolsError, unsupportedListError, collectDeclaredToolNames, resolveToolChoice, degradeChoiceForEmptyTools, emitDegradedChoiceTrace, consumeDeferLoading } = require('./adapter-common');
+const { isObj, str, newId, createSink, readBody: readBodyShared, sendJson, sendError, retryAfterHeaders, upstreamFailureFields, parseStreamErrorFrame, jsonDepthExceeded, sanitizeUsage, getAllowedAccounts, cacheReadTokens, extractSessionHints, extractMigrationFlags, isToolSearchType, emitConsumedTrace, dedupeJoin, unsupportedToolsError, unsupportedListError, collectDeclaredToolNames, resolveToolChoice, degradeChoiceForEmptyTools, emitDegradedChoiceTrace, consumeDeferLoading } = require('./adapter-common');
 const thinking = require('./thinking');
+
+/** 把 sink 收到的非 200 上游响应按 OpenAI 错误形状带回（优先原错误体，否则兜底 sendError）。 */
+function sendUpstreamFailure(res, sink, raw) {
+  const failure = upstreamFailureFields(sink.statusCode, raw, raw.slice(0, 500) || '上游返回空响应');
+  if (failure.error) {
+    sendJson(res, sink.statusCode, { error: failure.error }, retryAfterHeaders(sink));
+  } else {
+    sendError(res, sink.statusCode, failure.message, failure.code, 'upstream_error', retryAfterHeaders(sink));
+  }
+}
 
 // --------------------------------------------------------------------------
 // 请求翻译：Responses -> Chat Completions
@@ -347,13 +357,12 @@ function translateRequest(body) {
 // 响应翻译：Chat Completions -> Responses
 // --------------------------------------------------------------------------
 function mapUsage(u) {
-  const src = isObj(u) ? u : {};
-  const prompt = Number(src.prompt_tokens || 0);
-  const completion = Number(src.completion_tokens || 0);
-  const total = Number(src.total_tokens || prompt + completion);
-  const cached = (isObj(src.prompt_tokens_details) && Number(src.prompt_tokens_details.cached_tokens))
-    || Number(src.prompt_cache_hit_tokens || 0);
-  const reasoning = (isObj(src.completion_tokens_details) && Number(src.completion_tokens_details.reasoning_tokens)) || 0;
+  const src = sanitizeUsage(u) || {};
+  const prompt = src.prompt_tokens || 0;
+  const completion = src.completion_tokens || 0;
+  const total = src.total_tokens || prompt + completion;
+  const cached = cacheReadTokens(src) ?? 0;
+  const reasoning = (isObj(src.completion_tokens_details) && src.completion_tokens_details.reasoning_tokens) || 0;
   return {
     input_tokens: prompt,
     input_tokens_details: { cached_tokens: cached },
@@ -615,6 +624,11 @@ function createResponsesAdapter(deps) {
       if (finished) return;
       finished = true;
       if (!started) {
+        if (sink.statusCode !== 200) {
+          sendUpstreamFailure(res, sink, rawErr);
+          resolve();
+          return;
+        }
         sendError(res, 502, message, code || 'upstream_error', 'upstream_error');
         resolve();
         return;
@@ -640,12 +654,13 @@ function createResponsesAdapter(deps) {
       if (payload === '[DONE]') return;
       let j;
       try { j = JSON.parse(payload); } catch { return; }
-      if (j.error) {
-        finishFail(j.error.message || 'stream interrupted', j.error.code || 'stream_interrupted');
+      if (j && j.error) {
+        const err = parseStreamErrorFrame(j.error);
+        finishFail(err.message, err.code);
         return;
       }
-      if (j.model) model = j.model;
-      if (j.usage) usage = j.usage;
+      if (typeof j.model === 'string') model = j.model;
+      if (j.usage) usage = sanitizeUsage(j.usage);
       const ch = Array.isArray(j.choices) ? j.choices[0] : null;
       if (!ch) return;
 
@@ -676,8 +691,11 @@ function createResponsesAdapter(deps) {
       if (ch.finish_reason && textItem) closeText();
     }
 
+    let rawErr = '';
     const sink = createSink((chunk) => {
-      buf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      if (sink.statusCode !== 200) { rawErr += text; return; }
+      buf += text;
       let idx;
       while ((idx = buf.indexOf('\n\n')) >= 0) {
         const block = buf.slice(0, idx);
@@ -686,12 +704,13 @@ function createResponsesAdapter(deps) {
       }
     });
     sink.onEnd = () => {
-      if (buf.trim()) { try { handleBlock(buf); } catch { /* ignore */ } }
       if (finished) return;
       if (sink.statusCode !== 200) {
-        finishFail(`上游返回 ${sink.statusCode}`, `upstream_${sink.statusCode}`);
+        const failure = upstreamFailureFields(sink.statusCode, rawErr, `上游返回 ${sink.statusCode}`);
+        finishFail(failure.message, failure.code);
         return;
       }
+      if (buf.trim()) { try { handleBlock(buf); } catch { /* ignore */ } }
       finishOk();
     };
 
@@ -711,14 +730,15 @@ function createResponsesAdapter(deps) {
       // 不能等第一个 chunk 才发头：历史会话的上下文可能十几万 token，上游要算十几秒，
       // 客户端在这段时间里一个字节都收不到，会先把自己的 idle 计时器跑满报 "request timed out"。
       // OpenAI 自己的实现也是立刻回 response.created，出错时用 response.failed 事件表达。
-      start();
-
+      // 路由/本地拒绝会在 run() 内同步结束 sink（不发起上游），此时保留真实状态码与 Retry-After。
       try {
         run(req, sink, chat, keyName);
       } catch (e) {
         log('[responses] 调用上游失败: %s', e.message);
         finishFail('网关内部错误: ' + e.message, 'internal_error');
+        return;
       }
+      if (!finished) start();
     });
   }
 
@@ -736,14 +756,7 @@ function createResponsesAdapter(deps) {
         try {
           if (sink.statusCode !== 200) {
             // 上游错误体本身就是 OpenAI 风格，尽量原样带回，客户端能看懂
-            let parsed = null;
-            try { parsed = JSON.parse(raw); } catch { /* ignore */ }
-            if (parsed && parsed.error) {
-              sendJson(res, sink.statusCode, parsed);
-            } else {
-              sendError(res, sink.statusCode === 200 ? 502 : sink.statusCode,
-                raw.slice(0, 500) || '上游返回空响应', 'upstream_error', 'upstream_error');
-            }
+            sendUpstreamFailure(res, sink, raw);
             resolve();
             return;
           }
@@ -860,6 +873,10 @@ function createResponsesAdapter(deps) {
       sendError(res, 400, '请求体必须是 JSON 对象', 'bad_json');
       return;
     }
+    if (jsonDepthExceeded(parsed)) {
+      sendError(res, 400, '请求体嵌套层级过深', 'bad_request');
+      return;
+    }
 
     // 模型解析与校验（ADR-0003: 废除静默回落，支持显式别名，未知模型返回 404）
     if (resolveModel) {
@@ -879,6 +896,7 @@ function createResponsesAdapter(deps) {
       }
     }
 
+    req.__sessionHints = extractSessionHints(parsed);
     const { chat, notes } = translateRequest(parsed);
 
     // Issue #07 & US-46: 对未实现的厂商特定功能或工具类型返回明确错误，严禁静默丢弃

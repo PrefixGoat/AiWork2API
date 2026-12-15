@@ -565,6 +565,48 @@ async function runTests() {
   assert.strictEqual(dynChat.statusCode, 200);
   assert.strictEqual(mockUpstream.getRecordedRequests('/v1/chat/completions').length, 1);
 
+  // Simulate an unwritable destination without depending on platform file modes.
+  const aliasFile = path.join(gatewayDataDir, 'model-aliases.json');
+  const admin = { Cookie: adminCookie };
+  const aliases = () => requestGateway({ path: '/api/admin/aliases', method: 'GET', headers: admin });
+  const before = (await aliases()).body.aliases;
+  fs.renameSync(aliasFile, aliasFile + '.backup');
+  fs.mkdirSync(aliasFile);
+  try {
+    for (const alias of ['new-name', 'dynamic-speed', null]) {
+      const r = alias
+        ? await requestGateway({ path: '/api/admin/aliases', method: 'POST', headers: admin },
+          { alias, target: 'qwen3.8-max' })
+        : await requestGateway({ path: '/api/admin/aliases/dynamic-speed', method: 'DELETE', headers: admin });
+      assert.strictEqual(r.statusCode, 500);
+      assert.strictEqual(r.body.error.code, 'alias_save_failed');
+      assert.deepStrictEqual((await aliases()).body.aliases, before);
+    }
+    // 参数错误仍在写盘前返回 4xx，不因磁盘不可写变成 5xx。
+    const badParam = await requestGateway({ path: '/api/admin/aliases', method: 'POST', headers: admin }, { alias: '', target: '' });
+    assert.strictEqual(badParam.statusCode, 400);
+    assert.strictEqual(badParam.body.error.code, 'bad_request');
+    assert.deepStrictEqual((await aliases()).body.aliases, before);
+    const check = await requestGateway({ path: '/v1/chat/completions',
+      headers: { Authorization: 'Bearer ' + INV_KEY } },
+    { model: 'dynamic-speed', messages: [{ role: 'user', content: 'check' }] });
+    assert.strictEqual(check.statusCode, 200);
+    assert.strictEqual(mockUpstream.getRecordedRequests('/v1/chat/completions').at(-1).body.model, 'deepseek-flash');
+  } finally {
+    fs.rmdirSync(aliasFile);
+    fs.renameSync(aliasFile + '.backup', aliasFile);
+  }
+  const { ModelAliasManager } = require('../src/model-aliases');
+  const restart = () => new ModelAliasManager({ dataDir: gatewayDataDir, rawEnvAliases: 'legacy=deepseek-flash' });
+  assert.deepStrictEqual(restart().listAliases(), before);
+  // 恢复写入后重试成功，并能经重启读回。
+  const recovered = await requestGateway({ path: '/api/admin/aliases', method: 'POST', headers: admin },
+    { alias: 'recovered-speed', target: 'qwen3.8-max' });
+  assert.strictEqual(recovered.statusCode, 200);
+  assert.strictEqual(restart().listAliases()['recovered-speed'], 'qwen3.8-max');
+  assert.strictEqual((await requestGateway({ path: '/api/admin/aliases/recovered-speed', method: 'DELETE', headers: admin })).statusCode, 200);
+  assert.deepStrictEqual(restart().listAliases(), before);
+
   // 3) 动态删除别名
   const delAliasRes = await requestGateway({
     path: '/api/admin/aliases/dynamic-speed',
@@ -582,6 +624,12 @@ async function runTests() {
     messages: [{ role: 'user', content: 'test dynamic alias after delete' }],
   });
   assert.strictEqual(dynChatAfterDel.statusCode, 404);
+
+  for (const name of Object.keys((await aliases()).body.aliases)) {
+    const result = await requestGateway({ path: '/api/admin/aliases/' + name, method: 'DELETE', headers: admin });
+    assert.strictEqual(result.statusCode, 200);
+  }
+  assert.deepStrictEqual(restart().listAliases(), {}, 'explicit empty mapping must survive restart');
 
   // 5) 普通调用凭据访问管理接口必须被拒绝 (403 Forbidden)
   const forbiddenAccs = await requestGateway({

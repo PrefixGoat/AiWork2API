@@ -632,7 +632,7 @@ function partC() {
   const settingsView = html.slice(start, end);
   const netGroupAt = settingsView.indexOf('<h3>网络与日志</h3>');
   assert(netGroupAt >= 0, '设置页应有「网络与日志」组');
-  const netBlock = settingsView.slice(netGroupAt, settingsView.indexOf('<h3>模型回落</h3>'));
+  const netBlock = settingsView.slice(netGroupAt, settingsView.indexOf('<h3>接入配置首选模型</h3>'));
   for (const id of ['setLogRetention', 'setLogMaxMb', 'setLogCaptureSource']) {
     assert(netBlock.includes(`id="${id}"`), `「网络与日志」组里应有 ${id}`);
   }

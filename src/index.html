@@ -815,10 +815,10 @@
         </div>
 
         <div class="pane-sec">
-          <h3>模型回落</h3>
-          <p class="pane-desc">首选模型不可用时，自动回落到这里指定的模型。</p>
+          <h3>接入配置首选模型</h3>
+          <p class="pane-desc">复制接入配置时优先选用此模型。若凭据无法使用它，则按可用模型列表选择。已发出的请求不会自动更换模型。</p>
           <div class="field">
-            <label>回落到</label>
+            <label for="fallbackSel">首选模型</label>
             <select id="fallbackSel"><option value="">自动（默认）</option></select>
           </div>
           <div class="note" id="fallbackNote" style="margin-top:6px">读取中…</div>
@@ -3025,9 +3025,12 @@
         fetch('/api/admin/accounts', { headers: getAdminHeaders() }),
         fetch('/api/dashboard', { headers: getAdminHeaders(), cache: 'no-store' }),
       ]);
-      const accData = await accRes.json();
+      const accData = await accRes.json().catch(() => null);
       const dashData = await dashRes.json().catch(() => null);
-      const accounts = (accData && accData.accounts) || [];
+      if (!accRes.ok || !accData || !Array.isArray(accData.accounts)) {
+        throw new Error('无法核实账号状态（HTTP ' + accRes.status + '）');
+      }
+      const accounts = accData.accounts;
       const credits = (dashData && dashData.credits && dashData.credits.accounts) || {};
       renderAdminAccounts(accounts, credits);
     } catch (e) {
@@ -3064,6 +3067,33 @@
     if (acc.paused) return { cls: 'pause', text: '暂停选号' };
     if (acc.ready) return { cls: 'ok', text: '就绪' };
     return { cls: 'off', text: acc.status || '未知' };
+  }
+
+  // 写请求丢失回包时，服务端可能已经提交。重新读取列表，避免盲目重试。
+  async function submitAdminChange(button, url, options, reload){
+    if (button.disabled) return;
+    const action = button.textContent;
+    button.disabled = true;
+    try {
+      let response;
+      try {
+        response = await fetch(url, { ...options, headers: getAdminHeaders() });
+      } catch {
+        await reload();
+        toast(action + '结果未确认，请核对最新列表');
+        return;
+      }
+      const result = await response.json().catch(() => null);
+      if (!response.ok || (result && result.ok === false)) {
+        const reason = result && result.error && result.error.message;
+        toast(action + '失败：' + (reason || 'HTTP ' + response.status));
+        return;
+      }
+      await reload();
+      toast(action + (result && result.ok === true ? '成功' : '结果未确认，请核对最新列表'));
+    } finally {
+      button.disabled = false;
+    }
   }
 
   function renderAdminAccounts(accounts, creditsById){
@@ -3115,11 +3145,7 @@
         btnRename.onclick = async () => {
           const newName = prompt('输入新展示名称:', acc.name || acc.id);
           if (!newName || !newName.trim() || newName.trim() === acc.name) return;
-          await fetch(`/api/admin/accounts/${acc.id}`, {
-            method: 'PATCH', headers: getAdminHeaders(),
-            body: JSON.stringify({ name: newName.trim() }),
-          });
-          await reload();
+          await patch(btnRename, { name: newName.trim() });
         };
         nm.appendChild(document.createTextNode(' '));
         nm.appendChild(btnRename);
@@ -3214,12 +3240,9 @@
         b.onclick = onClick;
         return b;
       };
-      const patch = async (body) => {
-        await fetch(`/api/admin/accounts/${acc.id}`, {
-          method: 'PATCH', headers: getAdminHeaders(), body: JSON.stringify(body),
-        });
-        await reload();
-      };
+      const url = `/api/admin/accounts/${acc.id}`;
+      const patch = (button, body) => submitAdminChange(button, url,
+        { method: 'PATCH', body: JSON.stringify(body) }, reload);
 
       if (acc.source === 'dynamic'){
         // 行内刷新只打这一个账号的上游；其余账号继续用各自缓存（批量刷新才用工具条那个按钮）。
@@ -3235,16 +3258,15 @@
           await reload();
         }, { title: '只重新读取这个账号的余额/积分，不影响其他账号' }));
         if (acc.enabled){
-          act.appendChild(mkBtn(acc.paused ? '恢复' : '暂停选号', () => patch({ paused: !acc.paused }),
+          act.appendChild(mkBtn(acc.paused ? '恢复' : '暂停选号', event => patch(event.currentTarget, { paused: !acc.paused }),
             { title: '暂停选号：不再接新会话，已绑定的会话继续用这个号' }));
-          act.appendChild(mkBtn('禁用', () => patch({ enabled: false }), { danger: true, title: '禁用：立即退出选号并释放绑定' }));
+          act.appendChild(mkBtn('禁用', event => patch(event.currentTarget, { enabled: false }), { danger: true, title: '禁用：立即退出选号并释放绑定' }));
         } else {
-          act.appendChild(mkBtn('启用', () => patch({ enabled: true })));
+          act.appendChild(mkBtn('启用', event => patch(event.currentTarget, { enabled: true })));
         }
-        act.appendChild(mkBtn('移除', async () => {
+        act.appendChild(mkBtn('移除', async event => {
           if (!confirm(`确认移除账号 "${acc.name || acc.id}" 吗？本地凭据会被删除。`)) return;
-          await fetch(`/api/admin/accounts/${acc.id}`, { method: 'DELETE', headers: getAdminHeaders() });
-          await reload();
+          await submitAdminChange(event.currentTarget, url, { method: 'DELETE' }, reload);
         }, { danger: true }));
       } else {
         const note = document.createElement('span');
@@ -3320,9 +3342,11 @@
         showAdminLogin();
         return;
       }
-      const j = await r.json();
-      const keys = j.keys || [];
-      renderAdminKeys(keys);
+      const j = await r.json().catch(() => null);
+      if (!r.ok || !j || !Array.isArray(j.keys)) {
+        throw new Error('无法核实凭据状态（HTTP ' + r.status + '）');
+      }
+      renderAdminKeys(j.keys);
     }catch(e){
       container.textContent = '加载调用凭据列表失败: ' + e.message;
     }
@@ -3645,7 +3669,7 @@
     return formatById(saved).id;
   }
 
-  // 模型：回落模型优先；它不在该凭据能调的清单里就取清单第一个；清单为空退回 automodel
+  // 模型：首选模型优先；它不在该凭据能调的清单里就取清单第一个；清单为空退回 automodel
   // （automodel 跑单轮够用，只是多轮工具调用不可用，总比给个空字符串强）。
   function pickModel(fallbackModel, models){
     const list = Array.isArray(models) ? models.filter(Boolean) : [];
@@ -3676,7 +3700,7 @@
     };
   }
 
-  // 当前回落模型：设置页用的 /api/fallback 里 current 就是「实际回落」。
+  // 当前首选模型：设置页用的 /api/fallback 里 current 就是「首选模型」。
   // 读不到不算失败——退回模型清单第一个即可，不该因为设置接口挂了就复制不出配置。
   async function fetchFallbackModel(){
     try{
@@ -3949,7 +3973,8 @@
       const newName = prompt('输入新展示名称 (内部 ID 保持稳定):', k.name);
       if (newName === null) return;
       const newAccounts = prompt('输入允许访问的账号 (留空表示全部；输入逗号分隔集合；输入 none 表示空集合拒绝全部):',
-        k.account_policy.mode === 'all' ? '' : k.account_policy.accounts.join(', '));
+        k.account_policy.mode === 'all' ? ''
+          : (k.account_policy.accounts.length ? k.account_policy.accounts.join(', ') : 'none'));
       if (newAccounts === null) return;
       let policy;
       if (!newAccounts.trim()){
@@ -3959,12 +3984,10 @@
       } else {
         policy = { mode: 'explicit', accounts: newAccounts.split(/[,，\s]+/).filter(Boolean) };
       }
-      await fetch(`/api/admin/keys/${k.id}`, {
+      await submitAdminChange(btnEdit, `/api/admin/keys/${k.id}`, {
         method: 'PATCH',
-        headers: getAdminHeaders(),
         body: JSON.stringify({ name: newName.trim() || k.name, account_policy: policy }),
-      });
-      await loadAdminKeys();
+      }, loadAdminKeys);
     };
     actions.appendChild(btnEdit);
 
@@ -3975,11 +3998,8 @@
       btnRevoke.textContent = '撤销';
       btnRevoke.onclick = async () => {
         if (!confirm(`确认撤销凭据 "${k.name}" 吗？撤销后其发起的任何 HTTP 与 WebSocket 调用将立即被拒绝。`)) return;
-        await fetch(`/api/admin/keys/${k.id}/revoke`, {
-          method: 'POST',
-          headers: getAdminHeaders(),
-        });
-        await loadAdminKeys();
+        await submitAdminChange(btnRevoke, `/api/admin/keys/${k.id}/revoke`,
+          { method: 'POST' }, loadAdminKeys);
       };
       actions.appendChild(btnRevoke);
     }
@@ -4023,7 +4043,7 @@
     }
   };
 
-  // 管理后台：模型回落
+  // 管理后台：接入配置首选模型
   const SOURCE_LABEL = {
     ui: '当前由本面板设置',
     'env:FALLBACK_MODEL': '来自环境变量 FALLBACK_MODEL',
@@ -4044,13 +4064,13 @@
       sel.appendChild(opt);
     });
     sel.value = (d.source === 'ui') ? (d.current||'') : '';
-    $('fallbackNote').textContent = `实际回落：${d.current||'-'} · ${SOURCE_LABEL[d.source]||d.source}`;
+    $('fallbackNote').textContent = `首选模型：${d.current||'-'} · ${SOURCE_LABEL[d.source]||d.source}`;
   }
   async function loadFallback(){
     try{
       const r = await fetch('/api/fallback', { headers: getAdminHeaders() });
       if (r.ok) renderFallback(await r.json());
-      else $('fallbackNote').textContent = '读取回落设置需管理员权限';
+      else $('fallbackNote').textContent = '读取首选模型设置需管理员权限';
     }catch(e){ $('fallbackNote').textContent = '读取失败'; }
   }
   $('btnSaveFallback').onclick = async ()=>{

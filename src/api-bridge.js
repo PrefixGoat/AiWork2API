@@ -62,6 +62,7 @@
 'use strict';
 
 const http = require('http');
+const { createSseDecoder } = require('./sse-decoder');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
@@ -78,7 +79,7 @@ const { CredentialsContext, parseCookies, serializeAdminCookie } = require('./cr
 const { AccountPool } = require('./account-pool');
 const { ModelAliasManager } = require('./model-aliases');
 const { SessionRouter } = require('./session-router');
-const { readBody: readBodyShared, maskSecrets, cleanDebugDumps, getAllowedAccounts } = require('./adapter-common');
+const { readBody: readBodyShared, isObj, maskSecrets, cleanDebugDumps, getAllowedAccounts, cacheReadTokens, cacheWriteTokens, extractSessionHints, parseUpstreamError, retryAfterHeaders, jsonDepthExceeded, sanitizeUsage } = require('./adapter-common');
 const { ResponseHistoryManager } = require('./response-history');
 const { UsageRecorder } = require('./usage-ledger');
 const { RequestLogArchive } = require('./request-log-archive');
@@ -263,8 +264,8 @@ const DEBUG_DUMP_MAX_AGE_SEC = Number(process.env.DEBUG_DUMP_MAX_AGE_SEC || 8640
 const ENABLE_IN_MEMORY_CONTINUATION = process.env.ENABLE_IN_MEMORY_CONTINUATION === '1'
   || process.env.ENABLE_IN_MEMORY_CONTINUATION === 'true'
   || process.env.SERVER_HISTORY_ENABLED === '1';
-const HISTORY_MAX_ENTRIES = Number(process.env.HISTORY_MAX_ENTRIES || 500);
-const HISTORY_TTL_SEC = Number(process.env.HISTORY_TTL_SEC || 3600);
+const HISTORY_MAX_ENTRIES = Number(process.env.HISTORY_MAX_ENTRIES || process.env.MAX_RESPONSE_HISTORY || 500);
+const HISTORY_TTL_SEC = Number(process.env.HISTORY_TTL_SEC || process.env.RESPONSE_HISTORY_TTL_SECONDS || 3600);
 
 const STARTED_AT = Date.now();
 
@@ -411,20 +412,18 @@ function setLogUsage(req, usage) {
   m.total_tokens = usage.total_tokens != null ? usage.total_tokens
     : (input != null && output != null ? input + output : null);
   // 缓存命中/写入量只采信上游 usage：字段缺失记 null（页面显示 —），0 才是「测到未命中」。
-  const cachedRaw = (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens);
-  const cached = cachedRaw != null ? Number(cachedRaw)
-    : (usage.prompt_cache_hit_tokens != null ? Number(usage.prompt_cache_hit_tokens) : null);
-  const cachedWriteRaw = usage.prompt_cache_write_tokens != null
-    ? usage.prompt_cache_write_tokens : usage.cache_creation_input_tokens;
-  m.cached_tokens = (cached != null && Number.isFinite(cached)) ? cached : null;
-  m.cached_write_tokens = (cachedWriteRaw != null && Number.isFinite(Number(cachedWriteRaw)))
-    ? Number(cachedWriteRaw) : null;
+  m.cached_tokens = cacheReadTokens(usage);
+  m.cached_write_tokens = cacheWriteTokens(usage);
 }
 
 // 错误摘要只留一层皮：压掉换行、截到 200 字，避免把上游整段响应塞进日志。
 function setLogError(req, message) {
   if (message == null) return;
-  const text = String(message).replace(/\s+/g, ' ').trim().slice(0, 200);
+  // 不直接 String(对象)：深嵌套值会抛 RangeError，且对象内容不应进入日志摘要。
+  const raw = typeof message === 'string'
+    ? message
+    : (typeof message === 'number' || typeof message === 'boolean' ? String(message) : '');
+  const text = raw.replace(/\s+/g, ' ').trim().slice(0, 200);
   if (text) logMeta(req).error = text;
 }
 
@@ -838,7 +837,7 @@ let STATE = {
   tokens: { input: 0, output: 0, total: 0, cached: 0 },
   requests: 0,
   byModel: {},              // model_id -> {tokens, spent}
-  byKey: {},                // key_id 或 key 名称 -> {tokens, requests}
+  byKey: {},                // 只按凭据 ID 累计，展示名不能作为统计归属
   byAccount: {},            // account_id -> {tokens, requests, spent}
   sessions: {},             // scopedId -> {requests, tokens, label, ...}
   fallbackModel: '',        // 前端设置的回落模型（空 = 用 env / 自动挑）
@@ -855,6 +854,41 @@ try {
 } catch (e) { /* ignore */ }
 
 // --------------------------------------------------------------------------
+function addModelTotal(totals, model, tokens, requests) {
+  if (!model) return;
+  const row = totals[model] || (totals[model] = { tokens: 0, requests: 0 });
+  row.tokens += tokens;
+  row.requests += requests;
+}
+
+// 凭据文件只在管理操作时保存，统计可能是过期快照（含默认 0）。
+// 还原已落盘的 ID 级累计，旧版按展示名写的副本不能跨凭据用于恢复。
+for (const key of credentialsContext.keyStore.keys.values()) {
+  const saved = STATE.byKey[key.id];
+  if (!saved || saved.keyId !== key.id) continue;
+  for (const field of ['requests', 'tokens', 'cached', 'spent', 'input', 'output', 'last_used_at']) {
+    if (saved[field] != null) key.stats[field] = saved[field];
+  }
+  saved.byModel = Object.assign(Object.create(null), saved.byModel);
+  if (saved.input == null || saved.output == null) {
+    // 旧格式没有分方向及分模型快照，只迁移仍能归属到该 ID 的旧记录。
+    // 不从有限的会话列表重算累计请求数和总 token。
+    let input = 0, output = 0;
+    for (const session of Object.values(STATE.sessions)) {
+      if (session.keyId !== key.id) continue;
+      input += session.input || 0;
+      output += session.output || 0;
+      addModelTotal(saved.byModel, session.model, session.tokens || 0, session.requests || 0);
+    }
+    if (input + output === saved.tokens) {
+      key.stats.input = input;
+      key.stats.output = output;
+    }
+    saved.input = key.stats.input ?? 0;
+    saved.output = key.stats.output ?? 0;
+  }
+}
+
 // 用量账本（Issue #06）
 //   与上面的 STATE 完全独立：STATE 是「可被重置的本机计数器」，账本是「分桶历史」。
 //   两者写不同文件，resetLocalStats 只清前者（清空本机统计不得清掉账本）。
@@ -982,36 +1016,28 @@ function fallbackSource() {
 // 已知误判：两个人同时问一模一样的首句会被并成一个会话（概率低，可接受）。
 const MAX_SESSIONS = Number(process.env.MAX_SESSIONS || 50);
 
-function sessionFingerprint(req, parsed) {
+function sessionFingerprint(req, parsed, preExtractedHints) {
   const b = parsed || {};
   const msgs = Array.isArray(b.messages) ? b.messages : [];
   const firstUser = msgs.find((m) => m && m.role === 'user');
   const userText = contentToText(firstUser && firstUser.content) || '';
   // 隐私保护 (Issue #08 / US 50): 默认不保存、不记录会话首句摘要或聊天正文
   const label = '';
-  const pick = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 80) : null);
 
   // 1) 显式请求头（含 camelCase 变体）
   const hdr = req.headers['x-session-id'] || req.headers['x-conversation-id']
     || req.headers['x-chat-id'] || req.headers['x-conversationid'];
   if (hdr) return { id: String(hdr).slice(0, 80), explicit: true, label };
 
-  // 2) metadata.conversation_id / metadata.conversationId：部分 SDK 只发这里
-  const meta = (b.metadata && typeof b.metadata === 'object') ? b.metadata : null;
-  if (meta) {
-    const v = pick(meta.conversation_id) || pick(meta.conversationId);
-    if (v) return { id: v, explicit: true, label };
+  // 2–4) metadata、顶层会话字段、客户端缓存键（按顺序在翻译前提取）
+  const hints = preExtractedHints || extractSessionHints(b);
+  if (hints.sessionId) return { id: hints.sessionId, explicit: true, label };
+  if (hints.prompt_cache_key) {
+    // 缓存键原值只用于出站前缀缓存与 agent CLI 的 --session 续接，不写入会话统计、日志或响应 ID。
+    const raw = hints.prompt_cache_key.trim();
+    const id = 'pck-' + crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32);
+    return { id, cliSessionId: raw.slice(0, 80), explicit: true, label };
   }
-
-  // 3) 顶层会话字段：snake_case 与 camelCase 都认
-  for (const f of ['conversation_id', 'conversationId', 'session_id', 'sessionId', 'chat_id', 'chatId']) {
-    const v = pick(b[f]);
-    if (v) return { id: v, explicit: true, label };
-  }
-
-  // 4) 客户端把会话 ID 放在 prompt_cache_key 里（pi-ai 系客户端）
-  const pck = pick(b.prompt_cache_key);
-  if (pck) return { id: pck.slice(0, 80), explicit: true, label };
 
   // 5) 指纹兜底：system 前 4096 字 + 首条 user 消息
   const sys = msgs.find((m) => m && m.role === 'system');
@@ -1129,10 +1155,10 @@ function recordUsage(sessionId, modelId, usage, options = {}) {
   const ot = usage.completion_tokens || usage.output_tokens || 0;
   const tt = usage.total_tokens || (it + ot);
   // 前缀缓存命中量：不同后端字段名不一样，两个都认
-  const cached = (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens)
-    || usage.prompt_cache_hit_tokens || 0;
+  const measuredHit = cacheReadTokens(usage);
+  const cached = measuredHit ?? 0;
   // 缓存写：Anthropic 的 cache_creation_input_tokens / 部分上游的 prompt_cache_write_tokens
-  const cachedWrite = Number(usage.prompt_cache_write_tokens || usage.cache_creation_input_tokens || 0) || 0;
+  const cachedWrite = cacheWriteTokens(usage) ?? 0;
   STATE.tokens.input += it; STATE.tokens.output += ot; STATE.tokens.total += tt;
   STATE.tokens.cached = (STATE.tokens.cached || 0) + cached;
   STATE.tokens.cachedWrite = (STATE.tokens.cachedWrite || 0) + cachedWrite;
@@ -1159,33 +1185,24 @@ function recordUsage(sessionId, modelId, usage, options = {}) {
       : null,
     credits: cost,
     cacheHit: cached,
-    cacheMiss: Math.max(0, it - cached),
+    cacheMiss: measuredHit == null ? 0 : Math.max(0, it - cached),
     cacheWrite: cachedWrite,
   });
 
-  if (keyId) {
-    const keyObj = credentialsContext.keyStore.getKeyById(keyId);
-    if (keyObj && keyObj.stats) {
-      keyObj.stats.requests = (keyObj.stats.requests || 0) + 1;
-      keyObj.stats.tokens = (keyObj.stats.tokens || 0) + tt;
-      keyObj.stats.cached = (keyObj.stats.cached || 0) + cached;
-      keyObj.stats.spent = (keyObj.stats.spent || 0) + cost;
-      // 输入/输出分开记：个人视图的「合计」取自这里，如果两侧来源不同（合计来自计数器、
-      // 输入输出来自会话聚合），清账后就会出现「合计 0、输入 600」。
-      keyObj.stats.input = (keyObj.stats.input || 0) + it;
-      keyObj.stats.output = (keyObj.stats.output || 0) + ot;
-      keyObj.stats.last_used_at = new Date().toISOString();
-    }
-  }
-
   const kLabel = keyId || keyName;
   if (kLabel) {
-    const k = (STATE.byKey[kLabel] = STATE.byKey[kLabel] || { tokens: 0, requests: 0, cached: 0, spent: 0, keyId, keyName });
-    k.tokens += tt; k.requests += 1; k.cached = (k.cached || 0) + cached; k.spent = (k.spent || 0) + cost;
-  }
-  if (keyName && keyName !== kLabel) {
-    const k = (STATE.byKey[keyName] = STATE.byKey[keyName] || { tokens: 0, requests: 0, cached: 0, spent: 0, keyId, keyName });
-    k.tokens += tt; k.requests += 1; k.cached = (k.cached || 0) + cached; k.spent = (k.spent || 0) + cost;
+    const keyObj = keyId && credentialsContext.keyStore.getKeyById(keyId);
+    const k = keyObj ? keyObj.stats : (STATE.byKey[kLabel] || {});
+    k.requests = (k.requests || 0) + 1;
+    k.tokens = (k.tokens || 0) + tt;
+    k.cached = (k.cached || 0) + cached;
+    k.spent = (k.spent || 0) + cost;
+    k.input = (k.input || 0) + it;
+    k.output = (k.output || 0) + ot;
+    k.last_used_at = new Date().toISOString();
+    const byModel = STATE.byKey[kLabel]?.byModel || Object.create(null);
+    addModelTotal(byModel, String(modelId).split('/').pop(), tt, 1);
+    STATE.byKey[kLabel] = { ...k, keyId, keyName, byModel };
   }
 
   if (accountId) {
@@ -1281,13 +1298,22 @@ function usageSnapshot(real) {  const r = real || REAL;
 // - 支持客户端断连（signal/req.on('close')）终止与资源清理
 // --------------------------------------------------------------------------
 const MAX_STDERR_BYTES = 64 * 1024; // 64KB
+const activeAgentChildren = new Set();
 
 function runChat(sessionId, message, handlers, opts = {}) {
   const cliBin = opts.cliBin || DTCODER_BIN;
+  // CLI 参数不能含 NUL/控制字符；对来自客户端 prompt_cache_key / 会话头的值做确定性转义
+  // （先转义 % 避免碰撞），既保持同一输入映射到同一会话，又避免 spawn 失败时回显原值。
+  const encodeCliArg = (value) => String(value ?? '')
+    .replace(/%/g, '%25')
+    .replace(/[\u0000-\u001f\u007f]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).padStart(2, '0'));
+  const safeSessionId = encodeCliArg(sessionId);
+  // NUL 无法进入进程参数；替换成可见占位符，避免包含 NUL 的提问触发 spawn 异常并回显 prompt。
+  const safeMessage = String(message ?? '').replace(/\u0000/g, '\uFFFD');
   const args = [
     ...(opts.distArgs || DIST_ARGS), 'chat',
-    '--session', sessionId,
-    '--message', message,
+    '--session', safeSessionId,
+    '--message', safeMessage,
     '--json',
     '--dangerously-skip-permissions',
     '--agent', opts.agent || AGENT,
@@ -1305,9 +1331,11 @@ function runChat(sessionId, message, handlers, opts = {}) {
     // stdin MUST be 'ignore': dtcoder chat otherwise blocks on the stdin pipe.
     child = spawn(cliBin, args, { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
-    handlers.onError(`spawn failed: ${e.message}`);
+    // 不把 e.message 原样回显：Node 对非法参数会附带 Received '...'（可能含请求内容/会话键）。
+    handlers.onError(`spawn failed: ${e.code || 'invalid_arguments'}`);
     return null;
   }
+  activeAgentChildren.add(child);
 
   let buf = '';
   let stderrBuf = '';
@@ -1398,9 +1426,11 @@ function runChat(sessionId, message, handlers, opts = {}) {
 
   child.stdout.on('data', (d) => { armIdleTimer(); buf += d.toString(); flush(); });
   child.on('error', (e) => {
+    activeAgentChildren.delete(child);
     fail(`child error: ${e.message}`);
   });
   child.on('close', (code) => {
+    activeAgentChildren.delete(child);
     clearIdleTimer();
     buf = buf.trim();
     if (buf) {
@@ -1607,6 +1637,9 @@ async function downloadImage(url, maxBytes = 10 * 1024 * 1024, timeoutMs = 20000
   });
 }
 
+// 智能体模式的临时图片：请求正常收尾时由 cleanup 删除；进程关停时兜底清理残留文件。
+const activeTempImages = new Set();
+
 async function materializeImages(refs) {
   const paths = [];
   const tmp = [];
@@ -1619,6 +1652,7 @@ async function materializeImages(refs) {
       const file = path.join(os.tmpdir(), `aiwork-img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`);
       try {
         fs.writeFileSync(file, Buffer.from(m[2], 'base64'));
+        activeTempImages.add(file);
         paths.push(file);
         tmp.push(file);
       } catch (e) {
@@ -1629,6 +1663,7 @@ async function materializeImages(refs) {
     if (/^https?:\/\//i.test(u)) {
       try {
         const file = await downloadImage(u);
+        activeTempImages.add(file);
         paths.push(file);
         tmp.push(file);
       } catch (e) {
@@ -1768,6 +1803,21 @@ async function handleChatCompletions(req, res, keyName) {
     res.end(JSON.stringify({ error: { message: '请求体不是合法 JSON', type: 'invalid_request_error', code: 'bad_json' } }));
     return;
   }
+  if (!isObj(parsed)) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: { message: '请求体必须是 JSON 对象', type: 'invalid_request_error', code: 'bad_json' } }));
+    return;
+  }
+  if (parsed.messages !== undefined && !Array.isArray(parsed.messages)) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: { message: 'messages 必须是数组', type: 'invalid_request_error', code: 'bad_request' } }));
+    return;
+  }
+  if (jsonDepthExceeded(parsed)) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: { message: '请求体嵌套层级过深', type: 'invalid_request_error', code: 'bad_request' } }));
+    return;
+  }
 
   // 检查图片引用：明确禁止本地文件路径（如 /etc/passwd 或 C:\...），仅允许 data:base64 或 http(s) URL
   const imageRefs = extractImageRefs(parsed.messages || []);
@@ -1850,17 +1900,50 @@ async function runAgentPath(req, res, parsed, keyName) {
     const reqModel = parsed.model || [...MODEL_INFO.keys()][0];
     logMeta(req).model = reqModel;
     const stream = !!parsed.stream;
-    const sess = sessionFingerprint(req, parsed);
+    const hints = req.__sessionHints || extractSessionHints(parsed);
+    const sess = sessionFingerprint(req, parsed, hints);
     const sessionId = sess.id || `bridge-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const cliSessionId = sess.cliSessionId || sessionId;
 
     // 工具调用：CLI 无原生 function calling，用哨兵块协议模拟
     const tools = Array.isArray(parsed.tools) ? parsed.tools : [];
     const wantTools = tools.length > 0 && parsed.tool_choice !== 'none';
 
+    let prompt = buildPrompt(messages);
+    // 关键：协议块必须以 System 身份出现。buildPrompt 把整个对话压成一条 user 消息，
+    // 若只是追加在 User 后面，模型会当成"用户粘贴的一段文字"而忽略其指令性。
+    if (wantTools) prompt = `System: ${buildToolsBlock(tools, parsed.tool_choice)}\n\n${prompt}`;
+    if (!prompt.trim()) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: { message: 'empty prompt', type: 'invalid_request_error', code: 'empty_prompt' } }));
+      return;
+    }
+
+    // 未登录时 CLI 会"静默成功但产出为空"，调用方只会拿到空字符串，很难排查。
+    // 放在任何 await 之前同步拒绝：Responses 流式也能保留 503 状态码而不是先发 200。
+    const auth = authState();
+    if (auth.status !== 'active') {
+      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        error: {
+          message: 'AiWork CLI 未登录，服务端无法完成对话。请在宿主机执行 ./scripts/login.sh 或 aiworkcn login。',
+          type: 'service_unavailable',
+          code: 'cli_not_logged_in',
+          cli_auth: auth.status,
+        },
+      }));
+      return;
+    }
+
     // 图片：data URL 直接落盘；http(s) 先下载再落盘（CLI 不接受 remote-only 图片）
     const imageRefs = extractImageRefs(messages);
     const { paths: imagePaths, tmp: tmpImages, failed: imageErrors } = await materializeImages(imageRefs);
-    const cleanup = () => { for (const f of tmpImages) fs.unlink(f, () => {}); };
+    const cleanup = () => {
+      for (const f of tmpImages) {
+        activeTempImages.delete(f);
+        fs.unlink(f, () => {});
+      }
+    };
 
     // 请求里带了图但一张都没能拿到 -> 明确报错，避免模型对着空气回答
     if (imageRefs.length && !imagePaths.length) {
@@ -1872,17 +1955,6 @@ async function runAgentPath(req, res, parsed, keyName) {
           type: 'invalid_request_error', code: 'image_fetch_failed', details: imageErrors,
         },
       }));
-      return;
-    }
-
-    let prompt = buildPrompt(messages);
-    // 关键：协议块必须以 System 身份出现。buildPrompt 把整个对话压成一条 user 消息，
-    // 若只是追加在 User 后面，模型会当成"用户粘贴的一段文字"而忽略其指令性。
-    if (wantTools) prompt = `System: ${buildToolsBlock(tools, parsed.tool_choice)}\n\n${prompt}`;
-    if (!prompt.trim()) {
-      cleanup();
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: { message: 'empty prompt', type: 'invalid_request_error', code: 'empty_prompt' } }));
       return;
     }
 
@@ -1908,22 +1980,6 @@ async function runAgentPath(req, res, parsed, keyName) {
     if (overrideModel) log('model override: %s', overrideModel);
     if (imagePaths.length) log('images attached: %d', imagePaths.length);
 
-    // 未登录时 CLI 会"静默成功但产出为空"，调用方只会拿到空字符串，很难排查。
-    // 这里提前拦一道，返回明确的 503（authState 有 60s 缓存，不增加开销）。
-    const auth = authState();
-    if (auth.status !== 'active') {
-      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
-        error: {
-          message: 'AiWork CLI 未登录，服务端无法完成对话。请在服务器执行：docker compose exec aiwork aiworkcn login',
-          type: 'service_unavailable',
-          code: 'cli_not_logged_in',
-          cli_auth: auth.status,
-        },
-      }));
-      return;
-    }
-
     let full = '';
     let finalModel = reqModel;
     const onText = (t) => { full += t; };
@@ -1943,7 +1999,7 @@ async function runAgentPath(req, res, parsed, keyName) {
       });
       let finished = false;
       const base = () => ({ id: `chatcmpl-${sessionId}`, object: 'chat.completion.chunk', model: finalModel });
-      const child = runChat(sessionId, prompt, {
+      const child = runChat(cliSessionId, prompt, {
         onText: (t) => {
           if (!bufferFirst) {
             sendSSE(res, { ...base(), choices: [{ index: 0, delta: { content: t }, finish_reason: null }] });
@@ -2008,7 +2064,7 @@ async function runAgentPath(req, res, parsed, keyName) {
       req.on('close', abortChild);
     } else {
       let finished = false;
-      const child = runChat(sessionId, prompt, {
+      const child = runChat(cliSessionId, prompt, {
         onText, onFinalText, onModel,
         onError: (e) => { finished = true; cleanup(); if (!res.headersSent) { res.writeHead(502); res.end('bridge: ' + e); } },
         onClose: (code, usage, completed, modelId, stderr, failed) => {
@@ -2067,6 +2123,23 @@ async function runAgentPath(req, res, parsed, keyName) {
 // ADR-0022：上游 400 拒绝过思考参数的模型（进程生命周期内记住，重启清零）。
 const thinkingUnsupportedModels = new Set();
 
+// 非流式上游必须交付有效的消息。空文本与纯工具调用也都是合法结果。
+function validCompletionChoice(choice) {
+  const m = choice?.message;
+  if (!isObj(m)) return false;
+  if (m.tool_calls != null && (!Array.isArray(m.tool_calls) ||
+      !m.tool_calls.every(call => isObj(call?.function)))) return false;
+  if (m.function_call != null && !isObj(m.function_call)) return false;
+  if (typeof m.content === 'string') return true;
+  if (Array.isArray(m.content) && m.content.length > 0) return true;
+  return Boolean(
+    m.tool_calls?.length ||
+    m.function_call ||
+    (typeof m.reasoning_content === 'string' && m.reasoning_content.length > 0) ||
+    (typeof m.refusal === 'string' && m.refusal.length > 0),
+  );
+}
+
 function runDirectPath(req, res, parsed, keyName, failoverState = null) {
   const fState = failoverState || {
     attemptCount: 1,
@@ -2088,7 +2161,8 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
 
   const allowedAccounts = getAllowedAccounts(req);
   const keyId = req.__keyId || (req.__keyObj && req.__keyObj.id) || (keyName ? `legacy-${keyName}` : 'anon');
-  const sess = sessionFingerprint(req, parsed);
+  const hints = req.__sessionHints || extractSessionHints(parsed);
+  const sess = sessionFingerprint(req, parsed, hints);
   const rawSessionId = sess.id || `direct-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
   // 账号调度与会话绑定校验（ADR-0003 & ADR-0004: 排除已尝试账号、候选筛选、轮询调度与粘性）
@@ -2106,7 +2180,11 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
     meta.attempts = Math.max(0, (Number(fState.attemptCount) || 1) - 1);
     setLogError(req, routeRes.message);
     if (!res.headersSent) {
-      res.writeHead(routeRes.status || 503, { 'Content-Type': 'application/json; charset=utf-8' });
+      const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+      if (Number.isFinite(routeRes.retryAfterSec) && routeRes.retryAfterSec > 0) {
+        headers['Retry-After'] = String(routeRes.retryAfterSec);
+      }
+      res.writeHead(routeRes.status || 503, headers);
       res.end(JSON.stringify({
         error: {
           message: routeRes.message,
@@ -2229,6 +2307,8 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
 
   // ADR-0025：为 direct 请求注入按「账号 + 会话」派生的上游前缀缓存键。
   // 会话键用识别结果；无会话标识时传空串（不再用随机 id，否则每次请求都是新键、缓存恒 miss）。
+  // 客户端显式键无论注入开关都要保留；开启注入时再由 injectPromptCacheKey 追加账号隔离段。
+  if (hints.prompt_cache_key) payloadObj.prompt_cache_key = hints.prompt_cache_key;
   injectPromptCacheKey(payloadObj, account.id, sess.id || '');
 
   const payload = JSON.stringify(payloadObj);
@@ -2300,9 +2380,16 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
 
   // ADR-0004: 有限换号核心决策器
   const tryFailover = (errorInfo = {}) => {
-    if (signal.aborted || (errorInfo.message && String(errorInfo.message).includes('downstream cancelled'))) {
+    if (signal.aborted) {
       return false;
     }
+
+    const status = Number(errorInfo.statusCode || 0);
+    const is400 = (status === 400);
+    // 账本里这次失败记在「刚失败的那个账号」上：换号前的失败属于旧账号，不挪给接手的新账号。
+    if (!is400) noteAccountAttemptError(account.id, { model: logModel, key: keyId });
+    // 已有内容时只补齐失败账。保持既有调度行为，不追加冷却或跨账号重放。
+    if (fState.contentDelivered) return false;
 
     sessionRouter.recordAccountError(accountPool, account.id, {
       statusCode: errorInfo.statusCode,
@@ -2313,10 +2400,6 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
       timeout: errorInfo.timeout,
     });
 
-    const status = Number(errorInfo.statusCode || 0);
-    const is400 = (status === 400);
-    // 账本里这次失败记在「刚失败的那个账号」上：换号前的失败属于旧账号，不挪给接手的新账号。
-    if (!is400) noteAccountAttemptError(account.id, { model: logModel, key: keyId });
     const isRetryable = !is400 && (
       errorInfo.networkError ||
       errorInfo.timeout ||
@@ -2328,7 +2411,7 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
       status >= 500
     );
 
-    if (!fState.contentDelivered && canFailover && isRetryable && fState.attemptCount < sessionRouter.maxAccountAttempts) {
+    if (canFailover && isRetryable && fState.attemptCount < sessionRouter.maxAccountAttempts) {
       const candidates = sessionRouter.getCandidates({
         accountPool,
         targetModel: parsed.model,
@@ -2406,8 +2489,8 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
         if (status !== 200) dumpWrite(`${dumpId}-err-${status}.json`, text);
         log('upstream %d: %s', status, text.slice(0, 300));
 
-        let parsedErrBody = null;
-        try { parsedErrBody = JSON.parse(text); } catch (_) {}
+        const parsedErr = parseUpstreamError(text);
+        const parsedErrBody = parsedErr ? { error: parsedErr } : null;
 
         // ADR-0022：上游不认识思考参数时摘掉重试一次，并按模型记住，
         // 后续请求首试就不带。只在我们确实带过参数时才判。
@@ -2432,7 +2515,9 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
         setLogError(req, (parsedErrBody && parsedErrBody.error && parsedErrBody.error.message) || text);
 
         if (!res.headersSent) {
-          res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+          const errorHeaders = { 'Content-Type': 'application/json; charset=utf-8',
+            ...(retryAfterHeaders(upRes.headers) || {}) };
+          res.writeHead(status, errorHeaders);
           res.end(text || JSON.stringify({ error: { message: 'upstream error', type: 'upstream_error' } }));
         } else {
           res.write(`data: ${JSON.stringify({
@@ -2478,11 +2563,13 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
         const text = Buffer.concat(chunks).toString('utf8');
         dumpWrite(`${dumpId}-up.json`, text);
         let usage = null;
-        let out = text;
+        let out;
         try {
           const j = JSON.parse(text);
-          usage = j.usage || null;
-          if (j.model) logModel = j.model;
+          if (j.error || !Array.isArray(j.choices) || !j.choices.length ||
+              !j.choices.every(validCompletionChoice)) throw new Error('bad_upstream_response');
+          usage = sanitizeUsage(j.usage);
+          if (typeof j.model === 'string') logModel = j.model;
           // 规范化：tool_calls 里不该有 index（那是流式用的），reasoning 按配置剥掉
           for (const ch of j.choices || []) {
             const m = ch && ch.message;
@@ -2514,7 +2601,15 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
             if (REASONING === 'off') delete m.reasoning_content;
           }
           out = JSON.stringify(j);
-        } catch { /* 上游返回非 JSON 时原样透传 */ }
+        } catch {
+          // HTTP 200 可能已完成计费，异常体直接失败，不重试也不回显原始响应。
+          const message = '上游返回了无效的非流式响应';
+          setLogError(req, message);
+          noteAccountAttemptError(account.id, { model: logModel, key: keyId });
+          res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: { message, type: 'upstream_error', code: 'bad_upstream_response' } }));
+          return;
+        }
         recordUsage(sessionId, logModel, usage, {
           keyName,
           sess,
@@ -2551,30 +2646,32 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
     // 流式：不能纯 pipe。上游把 tool_calls 拆成几十个碎片帧（arguments 是分段给的），
     // 很多平台只认第一帧，拿到 "arguments":"{" 这种半截 JSON 就会执行失败 / 直接结束会话。
     // 这里把 tool_calls 碎片合并成一帧再下发，其余帧规范化后转发。
-    if (!res.headersSent) {
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-        'X-Accel-Buffering': 'no',
-      });
-    }
+    // 200 响应头延迟到真正要写内容/终帧时再发；交付内容前的元信息帧（role/usage/注释）先缓冲，
+    // 若随后断流换号，这些帧被丢弃且新账号 429/5xx 仍能保留真实状态码与 Retry-After。
     let usage = null;
-    let buf = '';
     let chunkId = '';
     const toolAcc = new Map(); // index -> {id,type,name,args}
     const rawDump = DEBUG_DUMP ? [] : null;
     let sawContent = false;      // 上游是否真的吐过正文
     let emittedToolCount = 0;    // 已经补发过几帧完整 tool_calls
     let reasoningText = '';      // 上游只给思考内容时留一份，用于兜底
-    let sentDone = false;        // 是否已经下发过 [DONE]
-    let sawUpstreamDone = false; // 上游是否真传过 [DONE]
     let lastFinish = null;       // 上游给的 finish_reason，排查空回复时用
 
     // 背压控制：当客户端消费较慢导致操作系统或响应缓冲满载时暂停上游拉取 (Issue #07)
     let pausedByBackpressure = false;
-    const write = (s) => {
+    const pendingFrames = [];
+    const MAX_PENDING_FRAMES_BYTES = 1024 * 1024;
+    let pendingBytes = 0;
+    const writeNow = (s) => {
       if (abandoned || res.writableEnded) return;
+      if (!res.headersSent) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'Connection': 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        });
+      }
       const ok = res.write(s);
       if (!ok && !pausedByBackpressure && upRes && typeof upRes.pause === 'function') {
         pausedByBackpressure = true;
@@ -2589,6 +2686,28 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
           });
         }
       }
+    };
+    const flushPending = () => {
+      while (pendingFrames.length) {
+        const frame = pendingFrames.shift();
+        pendingBytes -= Buffer.byteLength(frame);
+        writeNow(frame);
+      }
+      pendingBytes = 0;
+    };
+    const write = (s) => {
+      if (!fState.contentDelivered) {
+        const size = Buffer.byteLength(s);
+        if (pendingBytes + size > MAX_PENDING_FRAMES_BYTES) {
+          failStream('upstream metadata buffer exceeded');
+          return;
+        }
+        pendingBytes += size;
+        pendingFrames.push(s);
+        return;
+      }
+      flushPending();
+      writeNow(s);
     };
     const frame = (delta, finishReason) => `data: ${JSON.stringify({
       id: chunkId || `chatcmpl-${sessionId}`,
@@ -2617,37 +2736,68 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
 
     // 终帧已交付即收尾：客户端读到 [DONE] 后常立刻断开，onClientClose 会先销毁上游，
     // upRes 'end' 不再触发；若把记账放在 end 里，上游已返回的 usage 会丢失（token 显示 —）。
-    let finalized = false;
     const finalizeStreamSuccess = () => {
-      if (finalized || abandoned) return;
-      finalized = true;
+      if (settled || abandoned) return;
       settled = true;
-      if (!sawContent && !emittedToolCount) {
-        log('⚠ 空回复：上游既没给正文也没给工具调用（finish_reason=%s，思考 %d 字）',
-          lastFinish, reasoningText.length);
+      try {
+        if (!sawContent && !emittedToolCount) {
+          log('⚠ 空回复：上游既没给正文也没给工具调用（finish_reason=%s，思考 %d 字）',
+            lastFinish, reasoningText.length);
+        }
+        if (rawDump) {
+          dumpWrite(`${dumpId}-up.sse`, Buffer.concat(rawDump));
+          log('dump written: %s-{req.json,up.sse}', dumpId);
+        }
+        recordUsage(sessionId, logModel, usage, {
+          keyName,
+          sess,
+          keyId,
+          accountId: account.id,
+          latencyMs: Date.now() - attemptStartedAt,
+        });
+        logMeta(req).model = logModel;
+        setLogUsage(req, usage);
+      } finally {
+        // 终帧已交付：无论记账是否异常都必须结束响应并关闭上游，避免连接/并发槽滞留。
+        if (!res.writableEnded) { try { res.end(); } catch (_) {} }
+        try { if (upReq && !upReq.destroyed) upReq.destroy(); } catch (_) {}
       }
-      if (rawDump) {
-        dumpWrite(`${dumpId}-up.sse`, Buffer.concat(rawDump));
-        log('dump written: %s-{req.json,up.sse}', dumpId);
-      }
-      recordUsage(sessionId, logModel, usage, {
-        keyName,
-        sess,
-        keyId,
-        accountId: account.id,
-        latencyMs: Date.now() - attemptStartedAt,
-      });
-      logMeta(req).model = logModel;
-      setLogUsage(req, usage);
-      if (!res.writableEnded) res.end();
-      // 终帧已交付：上游剩余数据不再需要，主动关闭，避免连接与并发槽滞留。
-      try { if (upReq && !upReq.destroyed) upReq.destroy(); } catch (_) {}
       log('direct stream done session=%s model=%s content=%s tools=%d reasoning=%d usage=%j',
         sessionId, logModel, sawContent, emittedToolCount, reasoningText.length, usage);
     };
 
+    // 失败只结算一次。交付边界只限制重放，不影响当前账号的失败计数。
+    const failStream = (message, body) => {
+      if (abandoned || settled || signal.aborted) return;
+      const safeMsg = typeof message === 'string' && message ? message : 'upstream stream error';
+      // 先序列化错误帧：深嵌套 body 可能让 JSON.stringify 抛 RangeError；
+      // 若先置 settled 再抛错，外层 catch 再调 failStream 会被 settled 挡掉，请求永久挂起。
+      let errorFrame;
+      try {
+        errorFrame = 'data: ' + JSON.stringify(body || { error: {
+          type: 'upstream_error', code: 'stream_interrupted', message: safeMsg,
+        } }) + '\n\n';
+      } catch {
+        errorFrame = 'data: ' + JSON.stringify({ error: {
+          type: 'upstream_error', code: 'stream_interrupted', message: safeMsg,
+        } }) + '\n\n';
+      }
+      settled = true;
+      if (tryFailover({ statusCode: 502, networkError: !body, body, message: safeMsg })) return;
+      try {
+        setLogError(req, safeMsg);
+        logMeta(req).streamInterrupted = true;
+        pendingFrames.length = 0;
+        pendingBytes = 0;
+        writeNow(errorFrame);
+      } finally {
+        if (!res.writableEnded) { try { res.end(); } catch (_) {} }
+        if (upReq && !upReq.destroyed) { try { upReq.destroy(); } catch (_) {} }
+      }
+    };
+
     const handleBlock = (block) => {
-      if (abandoned || finalized) return;
+      if (abandoned || settled || signal.aborted) return;
       const dataLines = block.split('\n')
         .map((l) => l.trim())
         .filter((l) => l.startsWith('data:'))
@@ -2656,10 +2806,9 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
 
       const payload = dataLines.join('\n');
       if (payload === '[DONE]') {
-        sawUpstreamDone = true;
         emitToolCalls();
-        write('data: [DONE]\n\n');
-        sentDone = true;
+        flushPending();
+        writeNow('data: [DONE]\n\n');
         // 终帧已交付客户端：即使上游连接尚未关闭、res.end() 尚未调用，
         // 也不能把随后客户端的正常关闭记成 client_abort（见 emitRequestLog 的 close 判定）。
         logMeta(req).downstreamComplete = true;
@@ -2669,22 +2818,27 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
       }
 
       let j;
-      try { j = JSON.parse(payload); } catch { write(block + '\n\n'); return; }
-
-      // 流中错误帧拦截：若尚未交付正文，允许故障换号
-      if (j && j.error) {
-        if (!fState.contentDelivered && tryFailover({ statusCode: 502, body: j, message: j.error.message })) {
-          return;
-        }
-        setLogError(req, j.error.message || 'upstream stream error');
-        logMeta(req).streamInterrupted = true;
-        write(block + '\n\n');
+      try { j = JSON.parse(payload); } catch {
+        // 截断/损坏的 JSON data 帧不能原样写给客户端（会污染后续换号流或客户端解析）；
+        // 按流中断处理：尚未交付内容时交给 failStream 触发换号，已交付时走中断错误收尾。
+        failStream('upstream invalid JSON frame');
+        return;
+      }
+      if (!isObj(j)) {
+        // JSON.parse('null')/标量/数组等非对象帧按损坏帧处理，避免后续属性访问抛错拖垮进程。
+        failStream('upstream invalid JSON frame');
         return;
       }
 
-      if (j.id) chunkId = j.id;
-      if (j.model) logModel = j.model;
-      if (j.usage) usage = j.usage;
+      // 流中错误帧拦截：若尚未交付正文，允许故障换号
+      if (j.error) {
+        failStream(j.error.message || 'upstream stream error', j);
+        return;
+      }
+
+      if (typeof j.id === 'string') chunkId = j.id;
+      if (typeof j.model === 'string') logModel = j.model;
+      if (j.usage) usage = sanitizeUsage(j.usage);
 
       const ch = Array.isArray(j.choices) ? j.choices[0] : null;
       if (!ch) { write(block + '\n\n'); return; }
@@ -2770,6 +2924,8 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
       //    如果整轮一个字的正文都没有、只有思考，也在这里兜底补发，保证在 finish 之前
       if (ch.finish_reason) {
         lastFinish = ch.finish_reason;
+        // 已向客户端交付终帧语义后同样越过安全换号边界，不能换号再追发内容/终帧。
+        fState.contentDelivered = true;
         if (toolAcc.size) emitToolCalls();
       }
 
@@ -2777,6 +2933,8 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
       const outDelta = { ...delta };
       if (outDelta.content === null) outDelta.content = '';
       if (REASONING === 'off') delete outDelta.reasoning_content;
+      // 剥离思考后没有任何可交付字段的空帧直接跳过：不算元信息缓冲，避免长思考误触上限/假失败。
+      if (!ch.finish_reason && Object.keys(outDelta).length === 0) return;
       // 4) 只有 role 的帧，补一个空 content，避免严格客户端渲染 null
       if (outDelta.content === undefined && !outDelta.tool_calls && Object.keys(outDelta).length) {
         // 保留 reasoning/role 等字段，但确保 content 存在
@@ -2784,75 +2942,59 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
       }
       // 5) finish_reason 归一：老式 function_call 统一说成 tool_calls，平台才认
       const finishReason = ch.finish_reason === 'function_call' ? 'tool_calls' : ch.finish_reason;
-      write(`data: ${JSON.stringify({ ...j, choices: [{ ...ch, delta: outDelta, finish_reason: finishReason }] })}\n\n`);
+      // 只转发顶层与 choice 的原始类型字段：深嵌套 model/usage/扩展字段不能让序列化抛错或污染客户端。
+      const safeJ = {};
+      for (const [key, value] of Object.entries(j)) {
+        if (key === 'choices' || key === 'error') continue;
+        if (key === 'usage') { if (usage) safeJ.usage = usage; continue; }
+        if (key === 'model') { if (typeof value === 'string') safeJ.model = value; continue; }
+        if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || value === null) {
+          safeJ[key] = value;
+        }
+      }
+      if (!safeJ.model) safeJ.model = logModel;
+      const safeChoice = {};
+      for (const [key, value] of Object.entries(ch)) {
+        if (key === 'delta' || key === 'finish_reason') continue;
+        if (key === 'logprobs' && value !== null && typeof value === 'object') {
+          // 保留协议既有 logprobs 对象，但先验证可序列化且大小有界，防止深嵌套拖垮整帧。
+          try {
+            const serialized = JSON.stringify(value);
+            if (typeof serialized === 'string' && serialized.length <= 200000) safeChoice.logprobs = value;
+          } catch (_) { /* 不可序列化的异常 logprobs 直接丢弃 */ }
+          continue;
+        }
+        if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || value === null) {
+          safeChoice[key] = value;
+        }
+      }
+      safeChoice.delta = outDelta;
+      safeChoice.finish_reason = finishReason;
+      write(`data: ${JSON.stringify({ ...safeJ, choices: [safeChoice] })}\n\n`);
     };
 
+    const decoder = createSseDecoder(handleBlock);
     upRes.on('data', (chunk) => {
-      if (abandoned) return;
+      if (abandoned || settled || signal.aborted) return;
       if (rawDump) rawDump.push(chunk);
-      buf += chunk.toString('utf8');
-      let idx;
-      while ((idx = buf.indexOf('\n\n')) >= 0) {
-        if (abandoned) return;
-        const block = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        handleBlock(block);
+      try {
+        decoder.write(chunk);
+      } catch (e) {
+        // 深嵌套帧等可能通过 JSON.parse 但在 JSON.stringify 抛 RangeError，不能让它拖垮进程。
+        failStream('upstream frame error: ' + e.message);
       }
     });
     upRes.on('end', () => {
-      if (abandoned || settled) return;
-      settled = true;
-      if (res.writableEnded) return;
-      if (buf.trim()) handleBlock(buf);
-      if (abandoned) return;
-
-      // ADR-0004 & Issue #06: 上游流意外提前断开且未下发过 [DONE]
-      if (!sentDone && !sawUpstreamDone) {
-        // 未交付内容：安全换号
-        if (!fState.contentDelivered) {
-          if (tryFailover({ networkError: true, statusCode: 502, message: 'upstream connection closed prematurely before DONE' })) {
-            return;
-          }
-        }
-        // 已交付内容或不可重试：严禁伪造 [DONE] 或 finish_reason: 'stop'！下发明确中断失败帧
-        log('Stream interrupted prematurely after %s tokens delivered', fState.contentDelivered ? 'content' : 'metadata');
-        write(`data: ${JSON.stringify({
-          error: {
-            message: 'stream interrupted: upstream connection closed prematurely',
-            type: 'upstream_error',
-            code: 'stream_interrupted',
-          },
-        })}\n\n`);
-        setLogError(req, 'stream interrupted: upstream connection closed prematurely');
-        logMeta(req).streamInterrupted = true;
-        if (!res.writableEnded) res.end();
+      if (abandoned || settled || res.writableEnded) return;
+      try {
+        decoder.end();
+      } catch (e) {
+        failStream('upstream frame error: ' + e.message);
         return;
       }
-
-      emitToolCalls();
-      if (!sentDone) { write('data: [DONE]\n\n'); sentDone = true; logMeta(req).downstreamComplete = true; }
-      finalizeStreamSuccess();
+      failStream('stream interrupted: upstream connection closed prematurely');
     });
-    upRes.on('error', (e) => {
-      if (abandoned || settled) return;
-      settled = true;
-      log('upstream stream error: %s', e.message);
-      if (!fState.contentDelivered && tryFailover({ networkError: true, statusCode: 502, message: e.message })) {
-        return;
-      }
-      if (fState.contentDelivered) {
-        write(`data: ${JSON.stringify({
-          error: {
-            message: 'stream interrupted: ' + e.message,
-            type: 'upstream_error',
-            code: 'stream_interrupted',
-          },
-        })}\n\n`);
-        setLogError(req, 'stream interrupted: ' + e.message);
-        logMeta(req).streamInterrupted = true;
-      }
-      try { if (!res.writableEnded) res.end(); } catch { /* ignore */ }
-    });
+    upRes.on('error', (e) => failStream('stream interrupted: ' + e.message));
   });
 
   // ADR-0013：首字节超时与"空闲超时"是两回事。空闲超时由 socket timeout 负责，
@@ -2890,7 +3032,7 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
     if (abandoned || settled) return;
     settled = true;
     log('upstream connect failed: %s', e.message);
-    if (!signal.aborted && !fState.contentDelivered && tryFailover({ networkError: true, timeout: e.message.includes('timeout'), statusCode: 504, message: e.message })) {
+    if (!signal.aborted && tryFailover({ networkError: true, timeout: e.message.includes('timeout'), statusCode: 504, message: e.message })) {
       return;
     }
     if (!res.headersSent) {
@@ -2906,6 +3048,8 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
     } else {
       if (!res.writableEnded) {
         if (!signal.aborted) {
+          if (stream) logMeta(req).streamInterrupted = true;
+          setLogError(req, e.message);
           try {
             res.write(`data: ${JSON.stringify({
               error: { message: 'stream interrupted: ' + e.message, type: 'upstream_error', code: 'upstream_unreachable' }
@@ -3407,6 +3551,12 @@ async function handleAdminDebugTime(req, res) {
   }));
 }
 
+function sendAliasError(res, err) {
+  const failed = err.code === 'alias_save_failed';
+  res.writeHead(failed ? 500 : 400, { 'Content-Type': 'application/json' });
+  return res.end(JSON.stringify({ error: { message: err.message, code: failed ? err.code : 'bad_request' } }));
+}
+
 async function handleAdminAliasesRoute(req, res, url) {
   const parts = url.split('?')[0].split('/').filter(Boolean);
   if (parts.length === 3) {
@@ -3429,16 +3579,16 @@ async function handleAdminAliasesRoute(req, res, url) {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ ok: true, alias: entry.alias, target: entry.target }));
       } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: { message: err.message, code: 'bad_request' } }));
+        return sendAliasError(res, err);
       }
     }
-  } else if (parts.length === 4) {
-    const alias = decodeURIComponent(parts[3]);
-    if (req.method === 'DELETE') {
-      const deleted = modelAliasManager.removeAlias(alias);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+  } else if (parts.length === 4 && req.method === 'DELETE') {
+    try {
+      const deleted = modelAliasManager.removeAlias(decodeURIComponent(parts[3]));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true, deleted }));
+    } catch (err) {
+      return sendAliasError(res, err);
     }
   }
   res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -3579,10 +3729,9 @@ async function handleApiUsage(req, res, force) {
   if (invAuth.ok) {
     const key = invAuth.key;
     const allSessions = Object.values(STATE.sessions || {});
-    // 归属只认 keyId；老会话可能没有 keyId，才用名字兜底。
-    // 名字兜底不能无条件启用：createKey 不校验重名，两把同名 Key 会互相读到对方的用量。
+    // 展示名可以重复和修改，不能据此给会话认领新主人。
     const mySessions = allSessions
-      .filter((s) => (s.keyId ? s.keyId === key.id : (s.key && s.key === key.name)))
+      .filter((s) => s.keyId === key.id)
       .map((s) => ({
         id: s.id || s.rawId || s.scopedId,
         explicit: !!s.explicit,
@@ -3596,40 +3745,21 @@ async function handleApiUsage(req, res, force) {
         lastAt: s.lastAt,
       }));
 
-    const keyStat = (STATE.byKey && (STATE.byKey[key.id] || STATE.byKey[key.name])) || {};
-    const sessionInput = mySessions.reduce((acc, s) => acc + (s.input || 0), 0);
-    const sessionOutput = mySessions.reduce((acc, s) => acc + (s.output || 0), 0);
-    // 有 key.stats 就以它为准；0 是合法值（刚重置过），不能因为它是假值就回落到 byKey——
-    // 那会让「重置」在真实流量下看起来完全没生效。
-    const hasKeyStats = Boolean(key.stats);
-    const totalTokens = hasKeyStats ? (key.stats.tokens || 0) : (keyStat.tokens || (sessionInput + sessionOutput));
-    const reqCount = hasKeyStats ? (key.stats.requests || 0) : (keyStat.requests || 0);
-    const cachedTokens = hasKeyStats ? (key.stats.cached || 0) : (keyStat.cached || 0);
-    const spent = hasKeyStats ? (key.stats.spent || 0) : (keyStat.spent || 0);
-    // 分方向计数优先用凭据自己的计数器；老数据没有这两列（null）时才回落到会话聚合，
-    // 避免「合计来自计数器、输入输出来自会话」两个口径混用。
-    const inputTokens = (hasKeyStats && key.stats.input != null) ? key.stats.input : sessionInput;
-    const outputTokens = (hasKeyStats && key.stats.output != null) ? key.stats.output : sessionOutput;
-    // 按模型聚合：STATE.byModel 是部署级的，个人视图不能直接给出去；
-    // 用本凭据的会话聚合出来，否则默认部署（管理权限随调用凭据）下这张卡片永远是空的。
-    const byModel = {};
-    for (const s of mySessions) {
-      if (!s.model) continue;
-      const cur = (byModel[s.model] = byModel[s.model] || { tokens: 0, requests: 0 });
-      cur.tokens += s.tokens || 0;
-      cur.requests += s.requests || 0;
-    }
+    const saved = STATE.byKey[key.id];
+    const byModel = saved?.keyId === key.id ? saved.byModel : {};
+    const { tokens: totalTokens, requests: reqCount, cached: cachedTokens, spent,
+      input: inputTokens, output: outputTokens } = key.stats;
 
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({
       tokens: {
-        input: inputTokens,
-        output: outputTokens,
-        total: totalTokens,
-        cached: cachedTokens,
+        input: inputTokens ?? 0,
+        output: outputTokens ?? 0,
+        total: totalTokens ?? 0,
+        cached: cachedTokens ?? 0,
       },
-      requests: reqCount,
-      spent: spent,
+      requests: reqCount ?? 0,
+      spent: spent ?? 0,
       sessions: mySessions.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0)).slice(0, 20),
       session_count: mySessions.length,
       balance: 0,
@@ -3720,8 +3850,8 @@ function handleApiKeys(req, res) {
     token: k.token,
     revoked: k.revoked,
     account_policy: k.account_policy,
-    requests: k.stats.requests || (STATE.byKey[k.name] || {}).requests || 0,
-    tokens: k.stats.tokens || (STATE.byKey[k.name] || {}).tokens || 0,
+    requests: k.stats.requests,
+    tokens: k.stats.tokens,
   }));
   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify({ object: 'list', data: rows }));
@@ -4369,7 +4499,11 @@ async function handleRequest(req, res) {
     if (req.method === 'GET' && (url === '/api/models' || url === '/v1/models')) {
       if (AUTH_ON) {
         const adminAuth = credentialsContext.authenticateAdmin(req);
-        if (!adminAuth.ok) {
+        // ADR-0012 下调用凭据也有管理权限，但复制配置时仍须遵守该凭据的账号范围。
+        if (adminAuth.ok && adminAuth.type === 'invocation') {
+          req.__keyObj = adminAuth.key;
+          req.__keyName = adminAuth.key.name;
+        } else if (!adminAuth.ok) {
           const invAuth = credentialsContext.authenticateInvocation(req);
           if (!invAuth.ok) {
             res.writeHead(invAuth.status || 401, { 'Content-Type': 'application/json', 'WWW-Authenticate': 'Bearer' });
@@ -4506,7 +4640,23 @@ async function handleRequest(req, res) {
  * close() 之后的状态不可控，而旧对象上的存量连接照样能跑完。
  */
 function createGatewayServer() {
-  const srv = http.createServer(handleRequest);
+  const srv = http.createServer((req, res) => {
+    // handleRequest 是 async：内部异步处理器抛错会变成 rejected Promise，这里统一兜底，
+    // 避免未捕获拒绝直接结束网关进程。
+    Promise.resolve()
+      .then(() => handleRequest(req, res))
+      .catch((e) => {
+        log('handler error: %s', e && (e.stack || e.message));
+        if (!res.headersSent) {
+          try {
+            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: { message: 'internal error', type: 'server_error', code: 'internal_error' } }));
+          } catch (_) {}
+        } else if (!res.writableEnded) {
+          try { res.end(); } catch (_) {}
+        }
+      });
+  });
   // ---- Responses WebSocket（Codex Desktop / 新版 codex 的流式通道）----
   // provider=OpenAI 的流式请求不走 POST+SSE，而是 WS 升级到同一个 /v1/responses，
   // 发 {"type":"response.create", ...} 收 Responses 事件帧。不接这个 upgrade 的话，
@@ -4666,12 +4816,25 @@ function closeAllServers() {
 
 let shuttingDown = false;
 
+/** 关停兜底：终止仍在运行的 CLI 子进程并清理未回收的临时图片。 */
+function cleanupAgentRuntimeResources() {
+  for (const child of activeAgentChildren) {
+    try { if (!child.killed) child.kill('SIGTERM'); } catch (_) {}
+  }
+  activeAgentChildren.clear();
+  for (const file of activeTempImages) {
+    try { fs.unlinkSync(file); } catch (_) {}
+  }
+  activeTempImages.clear();
+}
+
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   log('shutting down (%s)...', signal);
   persistState(true);
-  // 账本最多攒了 30 秒的改动：退出路径用同步落盘，保证退出前一定写了一次。
+  // 账本最多攒了 30 秒的改动：先停止排新异步写盘并等在途落盘结束，再同步补刷一次。
+  try { await withTimeout(usageRecorder.drain(), SHUTDOWN_WAIT_MS); } catch (e) { log('flush usage ledger failed: %s', e.message); }
   try { usageRecorder.flush(); } catch (e) { log('flush usage ledger failed: %s', e.message); }
   // 先停掉所有监听：不再接新请求，重绑换下来的老 server 上的长连接也不会拖住退出。
   // 给在途请求留 2 秒收尾（它们的收尾会往归档队列里追加记录），超时就继续往下走。
@@ -4685,9 +4848,32 @@ async function shutdown(signal) {
   } catch (e) {
     log('flush request log archive failed: %s', e.message);
   }
-  // 收尾期内完成的请求会排进账本的 30 秒防抖计时器，退出前再同步落一次，
+  persistState(true); // 收尾期间成功的调用也需要写回个人累计。
+  // 收尾期内完成的请求只标脏不排异步（drain 已置 closed），退出前再同步落一次，
   // 否则「重启后数字不丢」在关停路径上不成立。
+  try { await withTimeout(usageRecorder.drain(), SHUTDOWN_WAIT_MS); } catch (e) { log('final usage ledger flush failed: %s', e.message); }
   try { usageRecorder.flush(); } catch (e) { log('final usage ledger flush failed: %s', e.message); }
+  persistState(true);
+  // 最后一轮归档冲刷直到队列清空或超时：收尾期仍可能有长请求完成并追加日志。
+  const archiveDeadline = Date.now() + SHUTDOWN_WAIT_MS;
+  for (let i = 0; i < 8; i++) {
+    try {
+      const remaining = Math.max(1, archiveDeadline - Date.now());
+      await withTimeout(
+        Promise.resolve(requestLogArchive.close()).catch((e) => log('final request log archive flush failed: %s', e.message)),
+        remaining,
+      );
+    } catch (e) {
+      log('final request log archive flush failed: %s', e.message);
+      break;
+    }
+    if (!requestLogArchive.queue || requestLogArchive.queue.length === 0) break;
+    if (Date.now() >= archiveDeadline) break;
+  }
+  // 这次等待期间仍可能有请求完成并更新累计/账本：退出前再同步补写（之后不再 await）。
+  persistState(true);
+  try { usageRecorder.flush(); } catch (e) { log('final usage ledger flush failed: %s', e.message); }
+  cleanupAgentRuntimeResources();
   process.exit(0);
 }
 

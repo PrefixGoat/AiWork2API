@@ -49,8 +49,8 @@ x-api-key: <key>            # Anthropic SDK 的标准写法
 | POST | `/api/local-stats/reset` | ✓ | 只重置本机统计，返回 `{ ok, usage }`；不清用量账本 |
 | GET | `/api/dashboard` | ✓ | 部署级只读仪表盘：账号池 / 积分 / 模型 / 本机统计（ADR-0009） |
 | GET | `/api/logs` | ✓ | 最近请求日志（内存环形缓冲 200 条，只收 `/v1/*`）；支持筛选参数，响应带归档状态 |
-| GET | `/api/fallback` | ✓ | 读回落模型：`{current, source, options}` |
-| POST | `/api/fallback` | ✓ | 设回落模型 `{model}`，空字符串=自动；未知模型 400 + 可用列表 |
+| GET | `/api/fallback` | ✓ | 读取接入配置首选模型：`{current, source, options}` |
+| POST | `/api/fallback` | ✓ | 设置接入配置首选模型 `{model}`，空字符串=自动；未知模型 400 + 可用列表 |
 | GET | `/healthz` | ✗ | 纯文本 `ok`，给探活用 |
 | GET | `/status` | ✗ | JSON：运行时长、守护进程状态、登录状态 |
 | GET | `/` | ✗ | 网页控制台（`PUBLIC_UI=0` 可关闭） |
@@ -61,18 +61,25 @@ x-api-key: <key>            # Anthropic SDK 的标准写法
 
 填 `/v1/models` 里的 id（如 `deepseek-flash`、`qwen3.8-max`）会真正路由到那个模型；填 `automodel` 走自动路由；带 vendor 前缀（如 `qwen/qwen3.8-max`）也能识别。
 
-三套协议统一执行**严格的显式模型匹配**（ADR-0003）：模型名既不是账号支持的真实模型、也没在 `model_aliases` 里定义，就返回 404。`/v1/chat/completions` 的错误体带 `available` 数组，另两套在 `message` 里指向 `GET /v1/models`。网关绝不静默替换。
+三套协议统一执行**严格的显式模型匹配**（ADR-0003）：模型名既不是账号支持的真实模型、也没在别名表里定义，就返回 404。`/v1/chat/completions` 的错误体带 `available` 数组，另两套在 `message` 里指向 `GET /v1/models`。网关绝不静默替换。
 
-这意味着 Claude Code 固定发的 `claude-sonnet-4-5`、Codex 固定发的 `gpt-6.1-sol` 都会 404，除非配好别名。早期版本曾把认不出的 `claude-*` 回落到 `ANTHROPIC_FALLBACK_MODEL`，ADR-0003 已废除该行为；现在这个变量只被 `/api/fallback` 与仪表盘展示读取，不参与请求解析，默认值是 `deepseek-flash` 或模型表首项，不是 `automodel`。
+这意味着 Claude Code 固定发的 `claude-sonnet-4-5`、Codex 固定发的 `gpt-6.1-sol` 都会 404，除非配好别名。早期版本曾把认不出的 `claude-*` 回落到 `ANTHROPIC_FALLBACK_MODEL`，ADR-0003 已废除该行为；现在这个变量只被 `/api/fallback`、仪表盘展示和生成接入配置时的模型选择读取，不参与请求解析，默认值是 `deepseek-flash` 或模型表首项，不是 `automodel`。
 
-客户端固定携带专有模型名时（Codex 的 `gpt-6.1-sol`、Claude Code 的 `claude-sonnet-4-5`），在控制台「账号池」TAB 的模型别名区或 `accounts.json` 里配置：
+### 管理模型别名
 
-```json
-"model_aliases": {
-  "gpt-6.1-sol": "qwen3.8-max",
-  "claude-sonnet-4-5": "deepseek-flash"
-}
-```
+使用已通过管理鉴权的请求。先用目标调用凭据查询 `GET /v1/models`，确认目标模型可用。下面的模型名仅作示例。
+
+|操作|请求|请求体或结果|
+|---|---|---|
+|查看|GET `/api/admin/aliases`|返回 `aliases` 映射表|
+|新增或覆盖|POST `/api/admin/aliases`|发送 JSON `{"alias":"my-model","target":"deepseek-flash"}`|
+|删除|DELETE `/api/admin/aliases/my-model`|返回 `deleted`，别名需按 URL 路径段编码|
+
+设置或删除后再次查询列表确认。保存失败时返回 500 和 `alias_save_failed`，原有映射保持生效。
+
+也可以在网关数据目录的 `model-aliases.json` 配置 `{"version":1,"aliases":{"my-model":"deepseek-flash"}}`，或在进程环境设置 `MODEL_ALIASES=my-model=deepseek-flash,other=qwen3.8-max`。直接修改文件或环境后重新启动进程。
+
+**升级到 1.2.1 时注意**，合法的本地 `aliases` 表整体优先，不与环境变量合并。删除最后一项会保存空表，重启也不会恢复环境中的映射。仅在没有配置本地表时使用环境映射。
 
 别名请求会精准转发到目标真实模型，上下文与 token 计算规则不变。
 
@@ -108,7 +115,9 @@ curl ... -H "x-session-id: chat-20261028-001"
 
 ## 前缀缓存
 
-缓存是**上游做的**，网关不缓存任何东西，只是把命中量记下来。响应里可能出现两种字段：
+前缀缓存由上游实现。直连模式默认根据账号和会话生成 `prompt_cache_key`，客户端提供键时追加当前账号的隔离段。设置 `PROMPT_CACHE_KEY_INJECT=0` 并重建容器可关闭自动生成和追加，原生 Chat 请求自带的键仍可透传。网关不复用旧回答，是否命中以及实际费用由上游决定。
+
+网关从上游用量统计中读取命中量。响应里可能出现两种字段：
 
 - `usage.prompt_tokens_details.cached_tokens`（qwen 系）
 - `usage.prompt_cache_hit_tokens`（deepseek 系）

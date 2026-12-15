@@ -173,9 +173,11 @@ function run() {
   for (let i = 1; i < headingAt.length; i++) {
     assert(headingAt[i] > headingAt[i - 1], `分组顺序应为 ${GROUPS.map((g) => g.title).join(' / ')}`);
   }
-  // 「网络与日志」之后是模型回落等既有区块，说明本组没有吞掉别的设置。
-  const fallbackAt = section.indexOf('<h3>模型回落</h3>');
-  assert(fallbackAt > headingAt[headingAt.length - 1], '网络与日志组应排在模型回落之前');
+  // 「网络与日志」之后是接入配置首选模型等既有区块，说明本组没有吞掉别的设置。
+  assert(!section.includes('自动回落') && !section.includes('实际回落'), '不得承诺自动换模型');
+  assert(section.includes('复制接入配置时优先选用此模型'), '必须说明首选模型用途');
+  const fallbackAt = section.indexOf('<h3>接入配置首选模型</h3>');
+  assert(fallbackAt > headingAt[headingAt.length - 1], '网络与日志组应排在接入配置首选模型之前');
 
   GROUPS.forEach((g, gi) => {
     const from = headingAt[gi];

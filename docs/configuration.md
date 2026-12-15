@@ -35,6 +35,10 @@
 | `ROUTER_BASE_URL` | 官方地址 | 上游直连地址，自建反代时改 |
 | `AIWORK_BILLING_BASE_URL` | 空（= 官方地址） | 只影响控制台「额度看板」的上游额度查询，不影响模型目录、设备授权与 Router Key 交换 |
 | `UPSTREAM_ACCOUNTS` | 空 | 多账号只读挂载，格式 `id:路径:ro`；留空读 `AGENTIX_STATE_DIR` |
+| `MODEL_ALIASES` | 空 | 逗号分隔的 别名=实际模型 列表，合法本地表优先，包括显式空表。见[管理模型别名](api-reference.md#管理模型别名) |
+| `PROMPT_CACHE_KEY_INJECT` | `1` | 直连模式注入账号隔离的前缀缓存键，设为 `0` 可关闭。见[前缀缓存](api-reference.md#前缀缓存) |
+| `MAX_RESPONSE_HISTORY` | `500` | Compose 的内存历史条数上限，映射到 Node 环境变量 `HISTORY_MAX_ENTRIES` |
+| `RESPONSE_HISTORY_TTL_SECONDS` | `3600` | Compose 的历史有效期（秒），映射到 Node 环境变量 `HISTORY_TTL_SEC` |
 | `MAX_ACCOUNT_ATTEMPTS` | `3` | 单请求最多尝试几个不同账号（含首次） |
 | `REQUEST_LOG_ARCHIVE` | `1` | 请求日志 JSONL 归档开关；`0` = 只留内存最近记录 |
 | `REQUEST_LOG_RETENTION_DAYS` | `14` | 归档保留天数的初始值（设置页可改，保存即生效） |

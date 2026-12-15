@@ -24,8 +24,8 @@
  */
 
 const {
-  isObj, str, newId, createSink, readBody: readBodyShared, sendJson,
-  estimateTokens, friendlyUpstreamError, getAllowedAccounts, extractMigrationFlags, isToolSearchType, emitConsumedTrace, unsupportedToolsError, unsupportedListError, collectDeclaredToolNames, resolveToolChoice, degradeChoiceForEmptyTools, emitDegradedChoiceTrace, consumeDeferLoading,
+  isObj, str, newId, createSink, readBody: readBodyShared, sendJson, retryAfterHeaders, isGatewayRoutingError, upstreamFailureFields, parseStreamErrorFrame, jsonDepthExceeded, sanitizeUsage,
+  estimateTokens, friendlyUpstreamError, getAllowedAccounts, cacheReadTokens, cacheWriteTokens, extractSessionHints, extractMigrationFlags, isToolSearchType, emitConsumedTrace, unsupportedToolsError, unsupportedListError, collectDeclaredToolNames, resolveToolChoice, degradeChoiceForEmptyTools, emitDegradedChoiceTrace, consumeDeferLoading,
 } = require('./adapter-common');
 const thinking = require('./thinking');
 
@@ -299,15 +299,14 @@ function translateRequest(body, ctx) {
 // 响应翻译：Chat Completions -> Anthropic Messages
 // --------------------------------------------------------------------------
 function mapUsage(u) {
-  const src = isObj(u) ? u : {};
-  const input = Number(src.prompt_tokens || 0);
-  const output = Number(src.completion_tokens || 0);
-  const cached = (isObj(src.prompt_tokens_details) && Number(src.prompt_tokens_details.cached_tokens))
-    || Number(src.prompt_cache_hit_tokens || 0);
+  const src = sanitizeUsage(u) || {};
+  const input = src.prompt_tokens || 0;
+  const output = src.completion_tokens || 0;
+  const cached = cacheReadTokens(src) ?? 0;
   return {
     input_tokens: input,
     output_tokens: output,
-    cache_creation_input_tokens: 0,
+    cache_creation_input_tokens: cacheWriteTokens(src) ?? 0,
     cache_read_input_tokens: cached,
   };
 }
@@ -341,6 +340,14 @@ function messageShell({ id, model, content, stopReason, stopSequence, usage }) {
     stop_sequence: stopSequence || null,
     usage: usage || emptyUsage(),
   };
+}
+
+/** 把上游非 200 错误体归一为 Anthropic 错误所需的 message / code。 */
+function upstreamFailureDetails(status, raw, modelHint) {
+  return upstreamFailureFields(status, raw, (errorInfo) =>
+    isGatewayRoutingError(errorInfo) && errorInfo.message
+      ? errorInfo.message
+      : friendlyUpstreamError(status, raw, modelHint));
 }
 
 // --------------------------------------------------------------------------
@@ -485,17 +492,19 @@ function createMessagesAdapter(deps) {
         mid, model, nextIndex, sawTextLen, sawToolBlocks, stopReason, usage);
     }
 
-    function finishFail(message, code) {
+    function finishFail(message, code, options = {}) {
       if (finished) return;
       finished = true;
+      const error = {
+        type: options.status === 429 ? 'rate_limit_error' : 'api_error',
+        message: str(message) || str(code),
+      };
+      if (code) error.code = str(code);
       if (!started) {
-        sendJson(res, 502, {
-          type: 'error',
-          error: { type: 'api_error', message },
-        });
+        sendJson(res, options.status || 502, { type: 'error', error }, options.headers);
         return;
       }
-      sse(res, { type: 'error', error: { type: 'api_error', message: str(message) || str(code) } });
+      sse(res, { type: 'error', error });
       res.end();
     }
 
@@ -511,12 +520,13 @@ function createMessagesAdapter(deps) {
       if (payload === '[DONE]') return;
       let j;
       try { j = JSON.parse(payload); } catch { return; }
-      if (j.error) {
-        finishFail(j.error.message || 'stream interrupted', j.error.code || 'stream_interrupted');
+      if (j && j.error) {
+        const err = parseStreamErrorFrame(j.error);
+        finishFail(err.message, err.code);
         return;
       }
-      if (j.model) model = j.model;
-      if (j.usage) usage = j.usage;
+      if (typeof j.model === 'string') model = j.model;
+      if (j.usage) usage = sanitizeUsage(j.usage);
       const ch = Array.isArray(j.choices) ? j.choices[0] : null;
       if (!ch) return;
 
@@ -578,7 +588,8 @@ function createMessagesAdapter(deps) {
       if (finished) return;
       if (sink.statusCode !== 200) {
         log('[messages] 上游 %d: %s', sink.statusCode, rawErr.replace(/\s+/g, ' ').slice(0, 300));
-        finishFail(friendlyUpstreamError(sink.statusCode, rawErr, chat.model), `upstream_${sink.statusCode}`);
+        const failure = upstreamFailureDetails(sink.statusCode, rawErr, chat.model);
+        finishFail(failure.message, failure.code, { status: sink.statusCode, headers: retryAfterHeaders(sink) });
         return;
       }
       sawToolBlocks = toolAcc.size;
@@ -603,13 +614,15 @@ function createMessagesAdapter(deps) {
 
     sink.onEnd = () => {
       if (sink.statusCode !== 200) {
+        const failure = upstreamFailureDetails(sink.statusCode, raw, chat.model);
         sendJson(res, sink.statusCode === 200 ? 502 : sink.statusCode, {
           type: 'error',
           error: {
             type: sink.statusCode === 429 ? 'rate_limit_error' : 'api_error',
-            message: friendlyUpstreamError(sink.statusCode, raw, chat.model),
+            message: failure.message,
+            code: failure.code,
           },
-        });
+        }, retryAfterHeaders(sink));
         return;
       }
       let j = null;
@@ -700,7 +713,12 @@ function createMessagesAdapter(deps) {
       sendJson(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: '请求体必须是 JSON 对象' } });
       return;
     }
+    if (jsonDepthExceeded(parsed)) {
+      sendJson(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: '请求体嵌套层级过深', code: 'bad_request' } });
+      return;
+    }
 
+    req.__sessionHints = extractSessionHints(parsed);
     const { chat, notes } = translateRequest(parsed, {});
 
     // Issue #07 & US-46: 对未实现的厂商特定功能或工具类型返回明确错误，严禁静默丢弃
@@ -808,10 +826,26 @@ function createMessagesAdapter(deps) {
   // Claude Code 用它判断上下文占用、决定何时自动压缩。上游没有这个端点，
   // 只能估算；偏大一点比偏小安全（偏小会在真要超限时才发现）。
   async function handleCountTokens(req, res) {
-    const { body } = await readBodyShared(req, MAX_BODY);
+    const { body, tooLarge, decodeError, unsupportedEncoding } = await readBodyShared(req, MAX_BODY);
+    const fail = (status, message, code) => sendJson(res, status, {
+      type: 'error', error: { type: 'invalid_request_error', message, code },
+    });
+    if (tooLarge) {
+      return fail(413, `请求体超过 ${Math.round(MAX_BODY / 1024 / 1024)}MB 上限`, 'body_too_large');
+    }
+    if (unsupportedEncoding) {
+      return fail(415, `无法解压请求体（Content-Encoding）: ${decodeError}`, 'unsupported_content_encoding');
+    }
+    if (decodeError) {
+      return fail(400, `请求体解压失败: ${decodeError}`, 'decompression_failed');
+    }
     let parsed = null;
-    try { parsed = JSON.parse(body); } catch { /* 按空请求处理 */ }
-    const { chat } = translateRequest(isObj(parsed) ? parsed : {}, {});
+    try { parsed = JSON.parse(body); } catch {
+      return fail(400, '请求体不是合法 JSON', 'bad_json');
+    }
+    if (!isObj(parsed)) return fail(400, '请求体必须是 JSON 对象', 'bad_json');
+    if (jsonDepthExceeded(parsed)) return fail(400, '请求体嵌套层级过深', 'bad_request');
+    const { chat } = translateRequest(parsed, {});
     let n = 0;
     for (const m of chat.messages) {
       n += estimateTokens(typeof m.content === 'string' ? m.content : JSON.stringify(m.content || ''));

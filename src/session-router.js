@@ -12,6 +12,7 @@
  */
 
 const { normalizeAccountScope, isAccountAllowed } = require('./credentials');
+const { ALL_ACCOUNTS_COOLING_DOWN } = require('./error-codes');
 
 /**
  * 模型级冷却复合键构造函数
@@ -118,9 +119,21 @@ class SessionRouter {
   }
 
   /**
+   * 账号在目标模型上的适用冷却截止时间：账号级与模型级取较晚者。
+   */
+  cooldownUntil(accountId, modelId = null) {
+    let until = this.cooldowns.get(String(accountId)) || 0;
+    if (modelId) {
+      const modelUntil = this.modelCooldowns.get(compositeModelCooldownKey(accountId, modelId)) || 0;
+      if (modelUntil > until) until = modelUntil;
+    }
+    return until;
+  }
+
+  /**
    * 筛选符合条件的候选账号 (US 9, US 16, US 17, US 27, US 31)
    */
-  getCandidates({ accountPool, targetModel, allowedAccounts = null, excludeAccountIds = null, checkConcurrency = true, skipReload = false, allowPaused = false }) {
+  getCandidates({ accountPool, targetModel, allowedAccounts = null, excludeAccountIds = null, checkConcurrency = true, skipReload = false, allowPaused = false, skipCooldown = false }) {
     if (!accountPool) return [];
     if (!skipReload) {
       this._syncReloadedAccounts(accountPool);
@@ -149,15 +162,8 @@ class SessionRouter {
       }
 
       // 3. 冷却状态检查（全账号与模型级作用域冷却）
-      const coolUntil = this.cooldowns.get(acc.id) || 0;
-      if (now < coolUntil) {
+      if (!skipCooldown && now < this.cooldownUntil(acc.id, targetModel)) {
         return false;
-      }
-      if (targetModel) {
-        const modelCoolUntil = this.modelCooldowns.get(compositeModelCooldownKey(acc.id, targetModel)) || 0;
-        if (now < modelCoolUntil) {
-          return false;
-        }
       }
 
       // 4. 并发余量检查
@@ -253,16 +259,35 @@ class SessionRouter {
           message: `当前支持模型 "${targetModel}" 的所有可用账号均已达到并发上限 (${this.maxConcurrencyLimit()})，请稍后重试。`,
         };
       }
-      const pausedOnly = this.getCandidates({
+      const relaxed = this.getCandidates({
         accountPool, targetModel, allowedAccounts, excludeAccountIds,
-        checkConcurrency: false, skipReload: true, allowPaused: true,
+        checkConcurrency: false, skipReload: true, allowPaused: true, skipCooldown: true,
       });
-      if (pausedOnly.length > 0) {
+      const active = relaxed.filter((acc) => !acc.paused);
+      if (active.length === 0 && relaxed.length > 0) {
         return {
           ok: false,
           status: 503,
           code: 'all_accounts_paused',
           message: `当前支持模型 "${targetModel}" 的账号全部处于「暂停选号」，已绑定的会话仍可继续，新会话请先恢复一个账号。`,
+        };
+      }
+      // 仅因账号级或模型级冷却而无候选：逐账号取适用截止时间的较晚者，再取合格账号最早恢复时间。
+      const cooling = active
+        .map((acc) => this.cooldownUntil(acc.id, targetModel))
+        .filter((until) => now < until);
+      if (cooling.length > 0) {
+        const earliest = Math.min(...cooling);
+        let retryAfterSec = null;
+        if (Number.isFinite(earliest) && earliest > now) {
+          retryAfterSec = Math.max(1, Math.ceil((earliest - now) / 1000));
+        }
+        return {
+          ok: false,
+          status: 503,
+          code: ALL_ACCOUNTS_COOLING_DOWN,
+          message: `当前支持模型 "${targetModel}" 的授权账号均处于临时冷却中，请稍后重试。`,
+          ...(retryAfterSec === null ? {} : { retryAfterSec }),
         };
       }
       return {
@@ -442,31 +467,45 @@ class SessionRouter {
 
   clearCooldown(accountId, modelId = null) {
     if (!accountId) return;
+    const id = String(accountId);
     if (modelId) {
-      this.modelCooldowns.delete(compositeModelCooldownKey(accountId, modelId));
-    } else {
-      this.cooldowns.delete(String(accountId));
+      this.modelCooldowns.delete(compositeModelCooldownKey(id, modelId));
+      return;
+    }
+    // 账号级清理（管理端「清除冷却」、账号重载）同时清掉该账号所有模型级冷却。
+    this.cooldowns.delete(id);
+    const prefix = id + '::';
+    for (const key of this.modelCooldowns.keys()) {
+      if (key.startsWith(prefix)) this.modelCooldowns.delete(key);
     }
   }
 
   isCooledDown(accountId, modelId = null) {
     const now = this.now();
-    const until = this.cooldowns.get(String(accountId)) || 0;
-    if (now < until) return true;
+    const id = String(accountId);
+    if (now < (this.cooldowns.get(id) || 0)) return true;
     if (modelId) {
-      const modelUntil = this.modelCooldowns.get(compositeModelCooldownKey(accountId, modelId)) || 0;
-      if (now < modelUntil) return true;
+      return now < (this.modelCooldowns.get(compositeModelCooldownKey(id, modelId)) || 0);
+    }
+    const prefix = id + '::';
+    for (const [key, until] of this.modelCooldowns) {
+      if (key.startsWith(prefix) && now < until) return true;
     }
     return false;
   }
 
   getCooldownRemaining(accountId, modelId = null) {
     const now = this.now();
-    const until = this.cooldowns.get(String(accountId)) || 0;
-    let rem = Math.max(0, until - now);
+    const id = String(accountId);
+    let rem = Math.max(0, (this.cooldowns.get(id) || 0) - now);
     if (modelId) {
-      const modelUntil = this.modelCooldowns.get(compositeModelCooldownKey(accountId, modelId)) || 0;
+      const modelUntil = this.modelCooldowns.get(compositeModelCooldownKey(id, modelId)) || 0;
       rem = Math.max(rem, Math.max(0, modelUntil - now));
+    } else {
+      const prefix = id + '::';
+      for (const [key, until] of this.modelCooldowns) {
+        if (key.startsWith(prefix)) rem = Math.max(rem, Math.max(0, until - now));
+      }
     }
     return rem;
   }

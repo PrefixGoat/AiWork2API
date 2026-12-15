@@ -13,8 +13,9 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const http = require('http');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { runChat } = require('../src/api-bridge');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -321,6 +322,45 @@ async function test5_DocumentationSynchronization() {
 
 async function test6_CleanReleaseAndAcceptanceTemplate() {
   console.log('[Test 6] 校验构建排他性与验收记录模板...');
+  const guide = fs.readFileSync(path.join(ROOT_DIR, 'docs', 'troubleshooting.md'), 'utf8');
+  assert.doesNotMatch(guide, /docker compose exec aiwork aiworkcn/);
+  assert.match(guide, /router_key_missing/);
+  assert.match(guide, /AGENTIX_HOST_STATE_DIR/);
+  const loginScript = fs.readFileSync(path.join(ROOT_DIR, 'scripts', 'login.sh'), 'utf8');
+  assert.doesNotMatch(loginScript, /docker compose exec aiwork aiworkcn/);
+  assert.match(loginScript, /宿主机/);
+  for (const src of ['src/adapter-common.js', 'src/api-bridge.js']) {
+    const content = fs.readFileSync(path.join(ROOT_DIR, src), 'utf8');
+    assert.doesNotMatch(content, /docker compose exec aiwork aiworkcn/,
+      `${src} 的错误指引不得要求用户在仅桥接层容器内执行官方 CLI`);
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'login-script-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'scripts'));
+    fs.copyFileSync(path.join(ROOT_DIR, 'scripts', 'login.sh'), path.join(tmp, 'scripts', 'login.sh'));
+    fs.writeFileSync(path.join(tmp, '.env'), 'AGENTIX_HOST_STATE_DIR="~/my state"\n');
+    const bin = path.join(tmp, 'bin');
+    const log = path.join(tmp, 'calls.log');
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(bin);
+    fs.mkdirSync(home);
+    const cli = path.join(bin, 'aiworkcn');
+    fs.writeFileSync(cli, '#!/bin/sh\nprintf "%s|%s\\n" "$AGENTIX_STATE_DIR" "$*" >> "$LOG_FILE"\n');
+    fs.chmodSync(cli, 0o755);
+    const env = { ...process.env, HOME: home, LOG_FILE: log, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+    delete env.AGENTIX_STATE_DIR;
+    delete env.AGENTIX_HOST_STATE_DIR;
+    const seenHome = spawnSync('bash', ['-c', 'printf %s "$HOME"'], { cwd: tmp, encoding: 'utf8', env }).stdout;
+    const result = spawnSync('bash', ['scripts/login.sh', '--device-code'], { cwd: tmp, encoding: 'utf8', env });
+    assert.strictEqual(result.status, 0, result.stderr);
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n');
+    assert.deepStrictEqual(calls, [
+      `${seenHome}/my state|login --device-code`,
+      `${seenHome}/my state|auth status --json`,
+    ]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
   const dockerignore = fs.readFileSync(path.join(ROOT_DIR, '.dockerignore'), 'utf-8');
   assert.ok(dockerignore.includes('.scratch/'), '.dockerignore 必须排除 .scratch/');
   assert.ok(dockerignore.includes('.git'), '.dockerignore 必须排除 .git');

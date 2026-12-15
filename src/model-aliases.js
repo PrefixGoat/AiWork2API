@@ -33,11 +33,11 @@ class ModelAliasManager {
       try {
         const raw = fs.readFileSync(this.aliasesFile, 'utf8');
         const data = JSON.parse(raw);
-        if (data && typeof data.aliases === 'object' && data.aliases !== null) {
+        if (data && typeof data.aliases === 'object' && data.aliases !== null && !Array.isArray(data.aliases)) {
           for (const [k, v] of Object.entries(data.aliases)) {
             if (k && v) this.aliases.set(String(k).trim().toLowerCase(), String(v).trim());
           }
-          if (this.aliases.size > 0) return;
+          return; // 显式空表表示已清空，不从环境变量恢复已删除的别名。
         }
       } catch (_) {}
     }
@@ -59,17 +59,20 @@ class ModelAliasManager {
     }
   }
 
-  save() {
+  save(next = this.aliases) {
+    const tmp = this.aliasesFile + '.tmp.' + process.pid;
     try {
-      if (!fs.existsSync(this.dataDir)) {
-        fs.mkdirSync(this.dataDir, { recursive: true });
-      }
-      const data = {
-        version: 1,
-        aliases: Object.fromEntries(this.aliases.entries()),
-      };
-      fs.writeFileSync(this.aliasesFile, JSON.stringify(data, null, 2), 'utf8');
-    } catch (_) {}
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      const data = { version: 1, aliases: Object.fromEntries(next) };
+      fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+      fs.renameSync(tmp, this.aliasesFile);
+      this.aliases = next;
+    } catch (cause) {
+      try { fs.unlinkSync(tmp); } catch (_) {}
+      const err = new Error('模型别名保存失败，请检查数据目录的写入权限与可用空间', { cause });
+      err.code = 'alias_save_failed';
+      throw err;
+    }
   }
 
   listAliases() {
@@ -80,15 +83,16 @@ class ModelAliasManager {
     if (!alias || !targetModel) throw new Error('别名 (alias) 与目标模型 (target) 均为必填字段');
     const key = String(alias).trim().toLowerCase();
     const val = String(targetModel).trim();
-    this.aliases.set(key, val);
-    this.save();
+    if (!key || !val) throw new Error('别名与目标模型不能为空');
+    this.save(new Map(this.aliases).set(key, val));
     return { alias: key, target: val };
   }
 
   removeAlias(alias) {
     const key = String(alias).trim().toLowerCase();
-    const deleted = this.aliases.delete(key);
-    if (deleted) this.save();
+    const next = new Map(this.aliases);
+    const deleted = next.delete(key);
+    if (deleted) this.save(next);
     return deleted;
   }
 

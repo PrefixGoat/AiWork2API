@@ -720,6 +720,42 @@ async function runTests() {
     console.log('  ✓ 5b & 5c: 抓包文件内敏感凭据严格脱敏，且有界清理生效，严格限制文件上限');
   }
 
+  // AC 2b: 旧部署变量（Compose 曾使用）直接经进程环境生效的回退验证
+  {
+    const gwPort7 = 18105;
+    const gw7 = startGatewayProcess({
+      ENABLE_IN_MEMORY_CONTINUATION: '1',
+      MAX_RESPONSE_HISTORY: '2',
+      RESPONSE_HISTORY_TTL_SECONDS: '3',
+    }, gwPort7);
+    await waitForGateway(gwPort7);
+    try {
+      const create = async (text) => {
+        mockUpstream.clear();
+        mockUpstream.queueResponse('/v1/chat/completions', {
+          status: 200,
+          body: { id: 'legacy-' + text, model: 'deepseek-flash',
+            choices: [{ message: { role: 'assistant', content: 'reply ' + text } }] },
+        });
+        const r = await requestGateway(gwPort7, { path: '/v1/responses', method: 'POST', key: KEY_A },
+          { model: 'deepseek-flash', input: text, store: true, stream: false });
+        assert.strictEqual(r.statusCode, 200, r.raw);
+        return r.body.id;
+      };
+      const read = (id) => requestGateway(gwPort7, { path: `/v1/responses/${id}`, method: 'GET', key: KEY_A });
+      const id1 = await create('one');
+      const id2 = await create('two');
+      const id3 = await create('three');
+      assert.strictEqual((await read(id1)).statusCode, 404, 'MAX_RESPONSE_HISTORY=2 应淘汰最早记录');
+      assert.strictEqual((await read(id2)).statusCode, 200);
+      await new Promise((r) => setTimeout(r, 3200));
+      assert.strictEqual((await read(id3)).statusCode, 404, 'RESPONSE_HISTORY_TTL_SECONDS=3 应使记录过期');
+    } finally {
+      gw7.kill();
+    }
+    console.log('  ✓ 2b: 旧部署变量 MAX_RESPONSE_HISTORY / RESPONSE_HISTORY_TTL_SECONDS 回退生效');
+  }
+
   mockUpstream.stop();
   console.log('\n>>> Issue #08 全部 5 项验收指标测试 100% 通过 ✓ <<<');
 }

@@ -12,9 +12,14 @@
 
 const crypto = require('crypto');
 const zlib = require('zlib');
+const { ALL_ACCOUNTS_COOLING_DOWN } = require('./error-codes');
 
 function isObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
-function str(v) { return v == null ? '' : String(v); }
+function str(v) {
+  if (v == null) return '';
+  if (typeof v === 'string') return v;
+  try { return String(v); } catch { return ''; }
+}
 function newId(prefix) { return `${prefix}_${crypto.randomBytes(12).toString('hex')}`; }
 
 /**
@@ -33,11 +38,21 @@ function createSink(onData) {
     writableEnded: false,
     finished: false,
     sendDate: false,
-    writeHead(code) { this.statusCode = code; this.headersSent = true; return this; },
-    setHeader() {},
-    getHeader() { return undefined; },
-    removeHeader() {},
-    hasHeader() { return false; },
+    headers: {},
+    writeHead(code, headers) {
+      this.statusCode = code;
+      this.headersSent = true;
+      if (headers && typeof headers === 'object') {
+        for (const [name, value] of Object.entries(headers)) {
+          this.headers[String(name).toLowerCase()] = value;
+        }
+      }
+      return this;
+    },
+    setHeader(name, value) { this.headers[String(name).toLowerCase()] = value; },
+    getHeader(name) { return this.headers[String(name).toLowerCase()]; },
+    removeHeader(name) { delete this.headers[String(name).toLowerCase()]; },
+    hasHeader(name) { return Object.prototype.hasOwnProperty.call(this.headers, String(name).toLowerCase()); },
     flushHeaders() {},
     write(chunk) {
       if (this.writableEnded) return true;
@@ -207,16 +222,159 @@ function readBody(req, maxBytes) {
   });
 }
 
-function sendJson(res, status, obj) {
+function sendJson(res, status, obj, headers) {
   if (res.headersSent) { if (!res.writableEnded) res.end(); return; }
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(obj));
+  let body;
+  let finalStatus = status;
+  try {
+    body = JSON.stringify(obj);
+  } catch {
+    // 先序列化再写头：深嵌套/不可序列化错误体不能导致「头已发、体未发」的挂起响应；
+    // 成功响应体无法序列化时改回 502（不能以 200 伪装成功）。
+    finalStatus = status >= 200 && status < 300 ? 502 : status;
+    body = JSON.stringify({
+      type: 'error',
+      error: { message: '网关内部错误：响应序列化失败', type: 'server_error', code: 'serialization_failed' },
+    });
+  }
+  res.writeHead(finalStatus, { 'Content-Type': 'application/json; charset=utf-8', ...(headers || {}) });
+  res.end(body);
 }
 
-function sendError(res, status, message, code, type) {
+const GATEWAY_ROUTING_ERROR_CODES = new Set([
+  'no_available_accounts',
+  'all_accounts_busy',
+  'all_accounts_paused',
+  ALL_ACCOUNTS_COOLING_DOWN,
+  'no_account_supports_model',
+  'no_accounts_permitted',
+  'empty_prompt',
+  'cli_not_logged_in',
+  'image_fetch_failed',
+  'upstream_unreachable',
+  'response_too_large',
+  'bad_upstream_response',
+  'tool_arguments_too_large',
+  'stream_interrupted',
+]);
+
+/** 是否为网关路由/权限/本地执行层自产的可读错误（消息已面向用户，协议适配不应再包一层上游异常）。 */
+function isGatewayRoutingError(errorInfo) {
+  return Boolean(errorInfo && typeof errorInfo.code === 'string'
+    && GATEWAY_ROUTING_ERROR_CODES.has(errorInfo.code));
+}
+
+/**
+ * 解析上游错误体：仅接受带 error 对象的 JSON，且只保留原始类型字段（字符串截断），
+ * 避免深嵌套/对象字段在后续 String 或 JSON.stringify 时抛 RangeError 导致挂起或崩溃。
+ */
+function parseUpstreamError(raw) {
+  try {
+    const parsed = JSON.parse(str(raw).trim());
+    if (!isObj(parsed) || !isObj(parsed.error)) return null;
+    const clean = {};
+    for (const [key, value] of Object.entries(parsed.error)) {
+      if (typeof value === 'string') clean[key] = value.slice(0, 1000);
+      else if (typeof value === 'number' || typeof value === 'boolean' || value === null) clean[key] = value;
+    }
+    return Object.keys(clean).length ? clean : null;
+  } catch { /* 非 JSON 错误体保持原有兜底 */ }
+  return null;
+}
+
+/**
+ * 归一上游非 200 响应：返回 { error, message, code }。
+ * fallback 可为字符串（默认优先用上游 error.message）或函数(errorInfo)（协议自定义文案策略）。
+ */
+function upstreamFailureFields(status, raw, fallback) {
+  const error = parseUpstreamError(raw);
+  const rawMessage = error && typeof error.message === 'string' ? error.message : '';
+  let message = typeof fallback === 'function'
+    ? fallback(error)
+    : (rawMessage || fallback || `上游返回 ${status}`);
+  if (typeof message !== 'string') message = rawMessage || (typeof fallback === 'string' ? fallback : `上游返回 ${status}`);
+  const rawCode = error && typeof error.code === 'string' ? error.code : '';
+  const code = rawCode || `upstream_${status}`;
+  return { error, message, code };
+}
+
+/** 从 sink 或 headers 对象提取 Retry-After（仅在存在时返回可合并的头对象）。 */
+function retryAfterHeaders(source) {
+  const headers = source && source.headers && typeof source.headers === 'object' ? source.headers : source;
+  if (!headers || typeof headers !== 'object') return undefined;
+  const value = headers['retry-after'] ?? headers['Retry-After'];
+  if (typeof value === 'string') return { 'Retry-After': value };
+  if (typeof value === 'number' && Number.isFinite(value)) return { 'Retry-After': String(value) };
+  return undefined;
+}
+
+function sendError(res, status, message, code, type, headers) {
   sendJson(res, status, {
-    error: { message, type: type || 'invalid_request_error', code: code || null, param: null },
-  });
+    error: {
+      message: str(message) || str(code) || '请求失败',
+      type: str(type) || 'invalid_request_error',
+      code: code == null ? null : str(code),
+      param: null,
+    },
+  }, headers);
+}
+
+/** 流错误帧字段解析：只接受字符串 message/code（截断长度），避免深嵌套值拖垮日志/序列化。 */
+function parseStreamErrorFrame(errorInfo) {
+  const info = isObj(errorInfo) ? errorInfo : null;
+  const message = info && typeof info.message === 'string' && info.message
+    ? info.message.slice(0, 1000) : 'stream interrupted';
+  const code = info && typeof info.code === 'string' && info.code
+    ? info.code.slice(0, 200) : 'stream_interrupted';
+  return { message, code };
+}
+
+/** 入站 JSON 嵌套深度上限检查（迭代遍历，避免递归栈溢出；正常请求远低于该阈值）。 */
+function jsonDepthExceeded(value, maxDepth = 200) {
+  const stack = [[value, 0]];
+  while (stack.length) {
+    const [node, depth] = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (depth > maxDepth) return true;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) stack.push([node[i], depth + 1]);
+    } else {
+      for (const key of Object.keys(node)) stack.push([node[key], depth + 1]);
+    }
+  }
+  return false;
+}
+
+/** 上游 usage 白名单化：只保留有限数值 token 字段，避免深嵌套/对象值导致 Number/算术抛错。 */
+function sanitizeUsage(usage) {
+  if (!isObj(usage)) return null;
+  const out = {};
+  const numeric = (v) => {
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
+    if (typeof v === 'string' && /^\d+(\.\d+)?$/.test(v.trim())) {
+      const n = Number(v.trim());
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    }
+    return null;
+  };
+  for (const key of [
+    'prompt_tokens', 'completion_tokens', 'total_tokens',
+    'input_tokens', 'output_tokens',
+    'prompt_cache_hit_tokens', 'prompt_cache_write_tokens',
+    'cache_creation_input_tokens', 'cache_read_input_tokens',
+  ]) {
+    const n = numeric(usage[key]);
+    if (n !== null) out[key] = n;
+  }
+  if (isObj(usage.prompt_tokens_details)) {
+    const cached = numeric(usage.prompt_tokens_details.cached_tokens);
+    if (cached !== null) out.prompt_tokens_details = { cached_tokens: cached };
+  }
+  if (isObj(usage.completion_tokens_details)) {
+    const reasoning = numeric(usage.completion_tokens_details.reasoning_tokens);
+    if (reasoning !== null) out.completion_tokens_details = { reasoning_tokens: reasoning };
+  }
+  return out;
 }
 
 /**
@@ -249,7 +407,7 @@ function friendlyUpstreamError(status, raw, modelHint) {
       + `多轮工具调用必须落在同一个后端上。`;
   }
   if (status === 401 || status === 403) {
-    return `上游鉴权失败（${status}）：router key 可能失效，执行 docker compose exec aiwork aiworkcn login 重新登录。`;
+    return `上游鉴权失败（${status}）：router key 可能失效，请在宿主机执行 ./scripts/login.sh 或 aiworkcn login 重新登录。`;
   }
   if (status === 429) {
     return '上游限流（429），稍后重试或降低并发。';
@@ -590,6 +748,36 @@ function emitDegradedChoiceTrace(log, name, domain) {
   log('[%s] tool_choice 降级不下发（目标不可用）: %s', d.name, name);
 }
 
+// 请求体翻译之前保留路由所需的白名单字段。请求上下文与出站 body 分开。
+function extractSessionHints(body) {
+  const pick = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 80) : null);
+  const meta = isObj(body.metadata) ? body.metadata : {};
+  const key = body.prompt_cache_key;
+  const sessionId = pick(meta.conversation_id) || pick(meta.conversationId)
+    || pick(body.conversation_id) || pick(body.conversationId)
+    || pick(body.session_id) || pick(body.sessionId) || pick(body.chat_id) || pick(body.chatId);
+  return { sessionId, prompt_cache_key: typeof key === 'string' && key.trim() ? key : null };
+}
+
+// 缺失、非法值不是实测零。仅接受非负整数及上游可能返回的数字字符串。
+function observedTokens(value) {
+  if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function cacheReadTokens(usage) {
+  return observedTokens(usage.prompt_tokens_details?.cached_tokens)
+    ?? observedTokens(usage.prompt_cache_hit_tokens);
+}
+
+function cacheWriteTokens(usage) {
+  return observedTokens(usage.prompt_cache_write_tokens)
+    ?? observedTokens(usage.cache_creation_input_tokens);
+}
+
 module.exports = {
-  isObj, str, newId, createSink, readBody, decompressBounded, isSupportedEncoding, sendJson, sendError, estimateTokens, friendlyUpstreamError, maskSecrets, cleanDebugDumps, getAllowedAccounts, extractMigrationFlags, isToolSearchType, consumedTrace, emitConsumedTrace, dedupeJoin, unsupportedToolsError, unsupportedListError, collectDeclaredToolNames, resolveToolChoice, degradeChoiceForEmptyTools, emitDegradedChoiceTrace, consumeDeferLoading,
+  cacheReadTokens, cacheWriteTokens,
+  extractSessionHints,
+  isGatewayRoutingError,
+  isObj, str, newId, createSink, readBody, decompressBounded, isSupportedEncoding, sendJson, sendError, retryAfterHeaders, parseUpstreamError, upstreamFailureFields, parseStreamErrorFrame, jsonDepthExceeded, sanitizeUsage, estimateTokens, friendlyUpstreamError, maskSecrets, cleanDebugDumps, getAllowedAccounts, extractMigrationFlags, isToolSearchType, consumedTrace, emitConsumedTrace, dedupeJoin, unsupportedToolsError, unsupportedListError, collectDeclaredToolNames, resolveToolChoice, degradeChoiceForEmptyTools, emitDegradedChoiceTrace, consumeDeferLoading,
 };

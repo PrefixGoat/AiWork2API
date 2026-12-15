@@ -244,6 +244,10 @@ class UsageRecorder {
     this._lastCapAttemptMs = 0;
     this._lastFoldMs = 0;
     this._persistSeq = 0;
+    this._syncSeq = 0; // 最近一次同步落盘的序号；异步 rename 晚到覆盖后据此同步修复
+    this._revision = 0;
+    this._pendingTmp = null; // 正在异步落盘、尚未 rename 的临时文件，同步落盘前要先作废它
+    this._closed = false; // drain 关停收尾开始后不再排新的异步写盘
     this._persistChain = Promise.resolve();
     this._load();
     // 启动即折一次：进程长期不重启时，接下来由 add 里的每小时节流兜底。
@@ -600,10 +604,29 @@ class UsageRecorder {
 
   /** 停止定时器并落盘 */
   close() {
+    this._closed = true;
+    this.flush();
+  }
+
+  /** 关停收尾：停止排新的异步写盘，等待在途异步落盘完成后同步刷一次最新快照。 */
+  async drain() {
+    this._closed = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    await this._persistChain.catch(() => {});
     this.flush();
   }
 
   _schedule() {
+    // 每次新增或折叠都改变数据版本，防抖合并的多次变更只排一次写入。
+    this._revision += 1;
+    this._queuePersist();
+  }
+
+  _queuePersist() {
+    if (this._closed) return;
     if (this.debounceMs <= 0) {
       this._persistAsync();
       return;
@@ -637,6 +660,7 @@ class UsageRecorder {
 
   async _writeAsync(seq) {
     if (seq !== this._persistSeq) return; // 已经有更新的一版在排队，本次不用写了
+    const revision = this._revision;
     let payload;
     try {
       payload = this._payload();
@@ -645,29 +669,60 @@ class UsageRecorder {
       return;
     }
     const tmp = `${this.filePath}.tmp.${process.pid}.${seq}`;
+    this._pendingTmp = tmp;
     try {
       await fsp.mkdir(path.dirname(this.filePath), { recursive: true });
       await fsp.writeFile(tmp, payload, 'utf8');
       if (seq !== this._persistSeq) {
         // 写完发现被顶掉了（例如退出时的同步落盘）：不能覆盖更新的内容。
+        this._pendingTmp = null;
         await fsp.unlink(tmp).catch(() => {});
         return;
       }
       await fsp.rename(tmp, this.filePath);
-      if (seq === this._persistSeq) this.dirty = false;
+      if (this._pendingTmp === tmp) this._pendingTmp = null;
+      if (seq < this._syncSeq) {
+        // 本轮异步 rename 在途期间已有同步落盘（flush/close），旧 rename 现在才落定，
+        // 可能把更新快照覆盖回旧值：立即同步重写当前内存最新快照修复。
+        this.dirty = true;
+        this._persistSync();
+        return;
+      }
+      if (seq === this._persistSeq && revision === this._revision) {
+        this.dirty = false;
+      } else {
+        // rename 完成时快照已过期（期间新增了记录）：标记脏并排下一次异步落盘；
+        // 关停时由 drain/close 统一同步补写。
+        this.dirty = true;
+        this._queuePersist();
+      }
     } catch (err) {
+      if (this._pendingTmp === tmp) this._pendingTmp = null;
       // 账本写不进去不能把网关带崩：保留 dirty，下次记录/退出时再试。
       await fsp.unlink(tmp).catch(() => {});
+      if (seq !== this._persistSeq) return; // 已被更新的一版顶掉，静默放弃
       this.log(`usage ledger persist failed: ${err.message}`);
     }
   }
 
   _persistSync() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
     const seq = ++this._persistSeq;
+    this._syncSeq = seq;
     let tmp = null;
     try {
       const dir = path.dirname(this.filePath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      // 先作废尚未 rename 的异步临时文件：即使它的 rename 已经在途，也不能
+      // 在这次同步写入之后用旧快照覆盖新内容。
+      if (this._pendingTmp) {
+        const pending = this._pendingTmp;
+        this._pendingTmp = null;
+        try { fs.unlinkSync(pending); } catch (_) {}
+      }
       tmp = `${this.filePath}.tmp.${process.pid}.${seq}`;
       fs.writeFileSync(tmp, this._payload(), 'utf8');
       fs.renameSync(tmp, this.filePath);
