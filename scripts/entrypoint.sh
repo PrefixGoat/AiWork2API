@@ -16,6 +16,13 @@ mkdir -p "$DATA_DIR"
 # 清理可能污染容器内出网请求的环境代理变量
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY 2>/dev/null || true
 
+# 可选更新执行器角色（ADR-0027）：同一镜像以 `updater` 命令启动独立执行器，
+# 只由 Compose 的 updater 服务使用（挂数据卷与 docker.sock），不监听网络端口。
+if [ "${1:-}" = "updater" ] || [ "${AIWORK_ROLE:-}" = "updater" ]; then
+  log "以更新执行器角色启动 (update-executor.js)..."
+  exec node /app/src/update-executor.js
+fi
+
 if [ "$UPSTREAM" = "direct" ]; then
   log "以直连模式 (UPSTREAM=direct) 启动 AiWork 桥接网关..."
   log "数据目录: $DATA_DIR | 监听端口: ${PORT:-8080}"

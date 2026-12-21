@@ -85,7 +85,7 @@ async function makeFixture(forcedPort) {
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
 
-  for (const f of ['docker-compose.yml', '.env.example']) {
+  for (const f of ['docker-compose.yml', '.env.example', 'package.json']) {
     fs.copyFileSync(path.join(ROOT_DIR, f), path.join(dir, f));
   }
   fs.copyFileSync(path.join(ROOT_DIR, 'scripts', 'quickstart.sh'), path.join(dir, 'scripts', 'quickstart.sh'));
@@ -266,6 +266,21 @@ async function test2_SystemdScriptDetectsDotAgentix() {
     assert.ok(dumpDir && dumpDir.endsWith('/data/gw-logs'),
       `DUMP_DIR 应落在安装目录下，实际：${dumpDir}`);
     assert.ok(!/^\/data\//.test(dumpDir), `DUMP_DIR 不应指向容器的 /data，实际：${dumpDir}`);
+
+    // package.json 必须随安装复制到 $PREFIX，src/version.js 从 ../package.json 读版本；缺了会回落 0.0.0
+    const installedPkg = path.join(home, '.local', 'share', 'aiwork-gateway', 'package.json');
+    assert.ok(fs.existsSync(installedPkg),
+      `start-systemd 必须把根目录 package.json 复制到安装目录 ${installedPkg}，否则控制台版本回落 0.0.0`);
+    const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+    const pkg = JSON.parse(fs.readFileSync(installedPkg, 'utf8'));
+    assert.strictEqual(pkg.version, rootPkg.version, '安装目录的 package.json 版本应来自当前源码根目录');
+
+    // 文档的手工安装/升级步骤也必须同步复制/替换 package.json
+    const configDoc = fs.readFileSync(path.join(ROOT_DIR, 'docs', 'configuration.md'), 'utf8');
+    assert.ok(configDoc.includes('cp package.json "$PREFIX/package.json"'),
+      'docs/configuration.md 裸机部署步骤应复制 package.json 到安装目录');
+    assert.ok(/systemd 裸机[\s\S]{0,220}package\.json/.test(configDoc),
+      'docs/configuration.md 手动升级路径应要求在 systemd 裸机升级时同步替换 package.json');
   } finally {
     cleanup(fixture.dir, home);
   }

@@ -71,6 +71,11 @@ const SCHEMA = {
     type: 'bool', def: true,
     label: '记录来源 IP 与浏览器标识',
   },
+  update_check_enabled: {
+    type: 'bool', def: true,
+    env: 'UPDATE_CHECK_ENABLED',
+    label: '自动检查更新',
+  },
 };
 
 const KNOWN_KEYS = Object.keys(SCHEMA);

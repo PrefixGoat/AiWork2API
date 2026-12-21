@@ -180,6 +180,12 @@
   .meta{font-size:11.5px;color:var(--muted);margin-top:8px;display:flex;gap:12px;flex-wrap:wrap;align-items:center}
   .badge{background:var(--panel);border:1px solid var(--border);padding:2px 8px;border-radius:7px;font-family:var(--mono);font-size:11px}
   .thinking{color:var(--muted);font-style:italic}
+  .thinking-box{margin:0 0 8px;border:1px solid var(--border);border-radius:10px;background:var(--panel);
+    font-size:12.5px;color:var(--muted);max-width:100%}
+  .thinking-box summary{cursor:pointer;padding:6px 10px;user-select:none;font-weight:600;line-height:1.4}
+  .thinking-box[open] summary{border-bottom:1px solid var(--border)}
+  .thinking-content{padding:8px 10px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text);
+    line-height:1.55;max-height:260px;overflow:auto}
   .typing{display:inline-block;width:18px}
   .typing::after{content:'▌';animation:blink 1s steps(2) infinite}
   @keyframes blink{0%,50%{opacity:1}51%,100%{opacity:0}}
@@ -433,6 +439,44 @@
   .badge.revoked{background:#fdecec;color:#b91c1c;border:1px solid #fecaca}
   .badge.policy{background:#eef0ff;color:#4338ca;border:1px solid #c7d2fe}
 
+  /* 软件更新区块与仪表盘状态徽标（ADR-0027 §9） */
+  .upd-badge{background:#eef0ff;border-color:#c7d2fe;color:#4338ca;font-weight:650;font-family:var(--mono);font-size:11px;cursor:pointer}
+  .upd-badge:hover{background:#e0e7ff;border-color:#a5b4fc}
+  .upd-badge[hidden]{display:none}
+  .upd-grid{display:flex;flex-wrap:wrap;gap:6px 24px;margin:4px 0 8px}
+  .upd-row{display:flex;align-items:baseline;gap:8px}
+  .upd-k{font-size:11.5px;color:var(--muted)}
+  .upd-v{font-family:var(--mono);font-size:12.5px;color:var(--text);font-weight:650}
+  .upd-status{font-size:12.5px;color:var(--text);line-height:1.5;margin:4px 0}
+  .upd-status.ok{color:var(--ok)}
+  .upd-status.warn{color:var(--warn)}
+  .upd-status.err{color:var(--danger)}
+  .upd-error{background:#fdecec;border:1px solid #fecaca;color:#b91c1c;border-radius:8px;padding:6px 9px;
+    font-size:12px;line-height:1.5;margin:4px 0 8px;word-break:break-word}
+  .upd-error[hidden]{display:none}
+  .upd-notes-wrap{margin-top:6px}
+  .upd-notes-wrap[hidden]{display:none}
+  .upd-notes-title{font-size:11.5px;color:var(--muted);margin-bottom:4px}
+  .upd-notes{margin:0;padding:10px 12px;background:var(--panel);border:1px solid var(--border);border-radius:10px;
+    font-family:var(--mono);font-size:12px;line-height:1.55;color:var(--text);white-space:pre-wrap;
+    word-break:break-word;max-height:260px;overflow:auto}
+  .upd-link{display:inline-block;margin-top:6px;font-size:12px;color:var(--primary);text-decoration:none}
+  .upd-link:hover{text-decoration:underline}
+  .upd-link[hidden]{display:none}
+  #updateSection.upd-focus{border-color:#a5b4fc;box-shadow:0 0 0 3px rgba(79,70,229,.18),var(--shadow)}
+  .upd-download-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 8px}
+  .upd-download-row button[hidden]{display:none}
+  .upd-apply-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 8px}
+  .upd-apply-row[hidden],.upd-apply-row button[hidden]{display:none}
+  .upd-manual{margin:6px 0 8px}
+  .upd-manual[hidden]{display:none}
+  .upd-manual .upd-notes{max-height:120px}
+  #whatsNewModal .gate-box,#updateModal .gate-box,#applyConfirm .gate-box,#rollbackConfirm .gate-box{max-width:460px}
+  #whatsNewModal .upd-modal-meta,#updateModal .upd-modal-meta,#applyConfirm .upd-modal-meta,#rollbackConfirm .upd-modal-meta{font-size:12px;color:var(--muted);line-height:1.6;margin-bottom:4px}
+  #whatsNewModal .upd-notes,#updateModal .upd-notes,#applyConfirm .upd-notes,#rollbackConfirm .upd-notes{max-height:240px;margin:8px 0 4px}
+  #whatsNewModal .row-btns,#updateModal .row-btns,#applyConfirm .row-btns,#rollbackConfirm .row-btns{display:flex;gap:8px;margin-top:12px}
+  #whatsNewModal .row-btns button,#updateModal .row-btns button,#applyConfirm .row-btns button,#rollbackConfirm .row-btns button{width:auto;margin-top:0;flex:1;min-width:0}
+
   /* 日志表 */
   .log-table{width:100%;border-collapse:collapse;font-size:12px;font-family:var(--mono)}
   .log-table th{text-align:left;font-weight:600;color:var(--muted);font-size:11px;letter-spacing:.04em;
@@ -498,6 +542,7 @@
         <div class="dash-sub" id="dashUpdated">正在读取…</div>
       </div>
       <div class="dash-actions">
+        <button class="badge upd-badge" id="dashUpdateBadge" type="button" hidden title="查看软件更新">有新版本</button>
         <button class="sm" id="btnDashRefresh" title="立即刷新仪表盘">刷新</button>
         <button class="primary sm" id="btnDashAdmin">配置账号池</button>
         <button class="sm" id="btnDashKey">新增凭据</button>
@@ -827,6 +872,73 @@
           </div>
         </div>
 
+        <div class="pane-sec" id="updateSection">
+          <h3>软件更新</h3>
+          <p class="pane-desc">显示当前运行版本，并从公开仓 GitHub Releases 检查是否有更高的正式版。检查只读取公开版本信息，不上报本机信息；自动检查开启时发现新版本会自动下载并校验官方源码包到数据卷，不会替换正在运行的网关。</p>
+          <div class="upd-grid">
+            <div class="upd-row"><span class="upd-k">当前版本</span><span class="upd-v" id="updCurrentVersion">—</span></div>
+            <div class="upd-row"><span class="upd-k">最新版本</span><span class="upd-v" id="updLatestVersion">—</span></div>
+            <div class="upd-row"><span class="upd-k">上一版本</span><span class="upd-v" id="updPrevVersion">—</span></div>
+            <div class="upd-row"><span class="upd-k">更新执行器</span><span class="upd-v" id="updExecutorState">读取中…</span></div>
+            <div class="upd-row"><span class="upd-k">上次检查</span><span class="upd-v" id="updCheckedAt">尚未检查</span></div>
+          </div>
+          <div class="upd-status" id="updStatusText">读取更新状态中…</div>
+          <div class="upd-error" id="updError" hidden></div>
+          <div class="set-item">
+            <div class="field">
+              <label for="updAutoCheck">自动检查更新</label>
+              <input id="updAutoCheck" type="checkbox" />
+              <span class="note" id="updToggleMsg" style="padding:0"></span>
+            </div>
+            <p class="set-desc">开启后启动时与每 6 小时自动检查公开仓的正式版发布，发现新版本会自动下载校验更新包并在仪表盘提示；关闭只停止自动检查、自动下载与提示，下面的「立即检查」和「下载更新」仍可手动使用。</p>
+          </div>
+          <div class="row-btns" style="margin:8px 0 10px">
+            <button class="primary sm" id="updCheckNow" type="button">立即检查</button>
+            <span class="note" id="updCheckMsg" style="padding:0"></span>
+          </div>
+          <div class="upd-download-row">
+            <button class="primary sm" id="updDownloadBtn" type="button" hidden disabled>下载更新</button>
+            <button class="sm ghost" id="updShowNotice" type="button" hidden>查看更新说明</button>
+            <span class="note" id="updDownloadMsg" style="padding:0"></span>
+          </div>
+          <div class="upd-error" id="updDownloadError" hidden></div>
+          <div class="upd-apply-row" id="updApplyRow" hidden>
+            <button class="primary sm" id="updApplyBtn" type="button" hidden disabled>应用更新</button>
+            <span class="note" id="updApplyMsg" style="padding:0"></span>
+          </div>
+          <div class="upd-error" id="updApplyError" hidden></div>
+          <div class="upd-apply-row" id="updRollbackRow" hidden>
+            <button class="sm" id="updRollbackBtn" type="button" hidden disabled>回退到上一版本</button>
+            <span class="note" id="updRollbackMsg" style="padding:0"></span>
+          </div>
+          <div class="upd-error" id="updRollbackError" hidden></div>
+          <div class="upd-manual" id="updManualUpgrade" hidden>
+            <div class="upd-notes-title">手动升级</div>
+            <p class="note" id="updManualHint" style="padding:0;margin:0 0 6px">当前部署未接入更新执行器（未启用可选 updater 服务、心跳离线或非 Docker 部署），无法一键应用更新或回退。请在宿主机项目目录按部署形态执行对应命令：</p>
+            <p class="note" id="updManualNoUpdaterHint" style="padding:0;margin:0 0 4px">未启用 updater 服务（默认单服务）：</p>
+            <pre class="upd-notes" id="updManualCmd">docker compose build --no-cache --pull && docker compose up -d</pre>
+            <div class="row-btns" style="margin-top:6px;display:flex;gap:8px;align-items:center">
+              <button class="sm ghost" id="updCopyManualCmd" type="button">复制命令</button>
+              <span class="note" id="updCopyManualMsg" style="padding:0"></span>
+            </div>
+            <p class="note" id="updManualUpdaterHint" style="padding:0;margin:10px 0 4px">已启用 updater 服务（需带 --profile updater 同时重建执行器，否则执行器仍是旧镜像）：</p>
+            <pre class="upd-notes" id="updManualCmdUpdater">docker compose --profile updater build --no-cache --pull && docker compose --profile updater up -d</pre>
+            <div class="row-btns" style="margin-top:6px;display:flex;gap:8px;align-items:center">
+              <button class="sm ghost" id="updCopyManualCmdUpdater" type="button">复制命令</button>
+              <span class="note" id="updCopyManualMsgUpdater" style="padding:0"></span>
+            </div>
+          </div>
+          <div class="upd-notes-wrap" id="updWhatsNewWrap" hidden>
+            <div class="upd-notes-title" id="updWhatsNewTitle">本次更新</div>
+            <pre class="upd-notes" id="updWhatsNewNotes"></pre>
+          </div>
+          <div class="upd-notes-wrap" id="updNotesWrap" hidden>
+            <div class="upd-notes-title" id="updNotesTitle">更新说明</div>
+            <pre class="upd-notes" id="updNotes"></pre>
+            <a class="upd-link" id="updReleaseLink" target="_blank" rel="noopener noreferrer" hidden>查看 Release 页面</a>
+          </div>
+        </div>
+
         <div class="pane-sec" id="adminPwdSection" style="display:none">
           <h3>管理口令</h3>
           <p class="pane-desc">已启用管理口令：管理操作需要额外校验。清空环境变量 ADMIN_PASSWORD 即可关闭。</p>
@@ -955,6 +1067,72 @@
   </div>
 </div>
 
+<!-- ========== 发现新版本弹窗（每浏览器每版本只自动弹出一次，说明按纯文本渲染） ========== -->
+<div class="gate" id="updateModal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+  <div class="gate-box">
+    <div class="p-head" style="margin-bottom:8px">
+      <strong id="updateModalTitle">发现新版本</strong>
+      <button class="ghost sm" id="updateModalClose" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="upd-modal-meta" id="updateModalMeta"></div>
+    <pre class="upd-notes" id="updateModalNotes"></pre>
+    <div class="row-btns">
+      <button class="primary" id="updateModalPrimary" type="button">查看更新</button>
+      <button class="ghost" id="updateModalLater" type="button">稍后再说</button>
+    </div>
+    <div class="gate-err" id="updateModalErr"></div>
+  </div>
+</div>
+
+<!-- ========== 应用更新二次确认框（显示当前/目标版本、在途请求数与重启提示） ========== -->
+<div class="gate" id="applyConfirm" role="dialog" aria-modal="true" aria-labelledby="applyConfirmTitle">
+  <div class="gate-box">
+    <div class="p-head" style="margin-bottom:8px">
+      <strong id="applyConfirmTitle">确认应用更新</strong>
+      <button class="ghost sm" id="applyConfirmClose" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="upd-modal-meta" id="applyConfirmMeta"></div>
+    <pre class="upd-notes" id="applyConfirmWarn"></pre>
+    <div class="row-btns">
+      <button class="primary" id="applyConfirmOk" type="button">确认应用并重启</button>
+      <button class="ghost" id="applyConfirmCancel" type="button">取消</button>
+    </div>
+    <div class="gate-err" id="applyConfirmErr"></div>
+  </div>
+</div>
+
+<!-- ========== 回退到上一版本二次确认框（显示当前/目标版本、在途请求数与重启提示，与应用确认框互斥） ========== -->
+<div class="gate" id="rollbackConfirm" role="dialog" aria-modal="true" aria-labelledby="rollbackConfirmTitle">
+  <div class="gate-box">
+    <div class="p-head" style="margin-bottom:8px">
+      <strong id="rollbackConfirmTitle">确认回退到上一版本</strong>
+      <button class="ghost sm" id="rollbackConfirmClose" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="upd-modal-meta" id="rollbackConfirmMeta"></div>
+    <pre class="upd-notes" id="rollbackConfirmWarn"></pre>
+    <div class="row-btns">
+      <button class="primary" id="rollbackConfirmOk" type="button">确认回退并重启</button>
+      <button class="ghost" id="rollbackConfirmCancel" type="button">取消</button>
+    </div>
+    <div class="gate-err" id="rollbackConfirmErr"></div>
+  </div>
+</div>
+
+<!-- ========== 本次更新弹窗（升级成功后首次打开按浏览器记录弹一次，说明按纯文本渲染） ========== -->
+<div class="gate" id="whatsNewModal" role="dialog" aria-modal="true" aria-labelledby="whatsNewTitle">
+  <div class="gate-box">
+    <div class="p-head" style="margin-bottom:8px">
+      <strong id="whatsNewTitle">本次更新</strong>
+      <button class="ghost sm" id="whatsNewClose" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="upd-modal-meta" id="whatsNewMeta"></div>
+    <pre class="upd-notes" id="whatsNewNotes"></pre>
+    <div class="row-btns">
+      <button class="primary" id="whatsNewOk" type="button">知道了</button>
+    </div>
+  </div>
+</div>
+
 <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.6.1/dist/chart.umd.min.js"
   integrity="sha384-Emf5ZVIUiarAdhkgtqK+5/Z5qIvM6QoVrS+qAVtfyZVuD5lIHrac0me485+Antp0"
   crossorigin="anonymous" referrerpolicy="no-referrer"
@@ -994,7 +1172,9 @@
   }
 
   const $ = (id) => document.getElementById(id);
-  const state = { models: [], model: null, messages: [], streaming: false, dashboard: null, dashLoading: false, tab: 'chat', modelChart: null, usageChart: null, effectiveBind: null, effectivePort: null, usageRange: '7d', usageGran: 'auto', usageBusy: false, usageAccount: '', usageAccountLabel: '' };
+  const state = { models: [], model: null, messages: [], streaming: false, dashboard: null, dashLoading: false, tab: 'chat', modelChart: null, usageChart: null, effectiveBind: null, effectivePort: null, usageRange: '7d', usageGran: 'auto', usageBusy: false, usageAccount: '', usageAccountLabel: '', updateStatus: null, updateToggleBusy: false, updateDownloadBusy: false, updateApplyBusy: false, updateApplyError: '', updateModalVersion: null, applyConfirmVersion: null, rollbackConfirmVersion: null, updateRollbackBusy: false, updateRollbackError: '', updateLastVersion: null, updateAuthExpired: false };
+  let updateFastTimer = null;
+  let updateAuthPrompted = false;
   let PENDING_ADD_ACCOUNT = false;
   let PENDING_CREATE_KEY = false;
 
@@ -1262,7 +1442,7 @@
     // 隐藏期间 renderDashboardCharts 会跳过（宽度为 0）；切回对话时补画一次。
     if (name === 'chat' && state.dashboard) renderDashboardCharts(state.dashboard);
     if (name === 'accounts') ensureAdminThen((st) => { loadAdminAccounts(st); loadAdminKeys(); }, 'accounts', knownSession);
-    if (name === 'settings') ensureAdminThen((st) => { loadFallback(); loadSettings(st); }, 'settings', knownSession);
+    if (name === 'settings') ensureAdminThen((st) => { loadFallback(); loadSettings(st); loadUpdateStatus(); }, 'settings', knownSession);
     if (name === 'usage') { loadUsage(true); loadUsageBuckets(); }
     if (name === 'models') loadModels();
     if (name === 'logs') loadLogs();
@@ -2624,10 +2804,22 @@
     body.appendChild(spanThinking);
     body.appendChild(spanTyping);
 
+    // 思考过程：默认收起，点击 summary 展开/收起；只有真正收到 reasoning 字段才显示。
+    const thinkingBox = document.createElement('details');
+    thinkingBox.className = 'thinking-box';
+    thinkingBox.hidden = true;
+    const thinkingSummary = document.createElement('summary');
+    thinkingSummary.textContent = '思考过程';
+    const thinkingContent = document.createElement('div');
+    thinkingContent.className = 'thinking-content';
+    thinkingBox.appendChild(thinkingSummary);
+    thinkingBox.appendChild(thinkingContent);
+    body.parentNode.insertBefore(thinkingBox, body);
+
     state.streaming = true;
     setConn('busy');
 
-    let acc = '', usage = null;
+    let acc = '', reasoning = '', usage = null;
     try{
       const resp = await fetch('/v1/chat/completions', {
         method:'POST', headers:H,
@@ -2652,7 +2844,15 @@
             const payload = line.slice(6);
             if (payload === '[DONE]') continue;
             let obj; try{ obj = JSON.parse(payload); }catch{ continue; }
-            const delta = obj.choices && obj.choices[0] && obj.choices[0].delta && obj.choices[0].delta.content;
+            const deltaObj = obj.choices && obj.choices[0] && obj.choices[0].delta || {};
+            const reasoningDelta = deltaObj.reasoning_content;
+            if (typeof reasoningDelta === 'string' && reasoningDelta){
+              reasoning += reasoningDelta;
+              thinkingContent.textContent = reasoning;
+              if (thinkingBox.hidden) thinkingBox.hidden = false;
+              $('msgs').scrollTop = $('msgs').scrollHeight;
+            }
+            const delta = deltaObj.content;
             if (delta){
               if(!started){ body.textContent = ''; started = true; }
               acc += delta;
@@ -2783,6 +2983,8 @@
         const j = await r.json();
         if (r.ok && j.ok){
           setAdminToken(j.token);
+          state.updateAuthExpired = false;
+          updateAuthPrompted = false;
           gate.classList.remove('open');
           const target = PENDING_TAB;
           PENDING_TAB = null;
@@ -4199,6 +4401,946 @@
     toast(ok ? '命令已复制，到宿主机终端执行' : '复制失败，请手动选中命令复制');
   }
 
+  // 软件更新面板（ADR-0027 §9）：状态只从 /api/update/* 读取，更新说明一律以 textContent 纯文本渲染。
+  function formatUpdateTime(v){
+    if (!v) return '—';
+    const d = new Date(v);
+    if (!isFinite(d.getTime())) return String(v);
+    return d.toLocaleString('zh-CN', { hour12: false });
+  }
+
+  function renderUpdateBadge(st){
+    const badge = $('dashUpdateBadge');
+    if (!badge) return;
+    let text = '';
+    const staged = st && st.staged;
+    const op = st && st.operation;
+    if (op && op.status === 'running'){
+      text = op.action === 'rollback' ? '回退进行中' : '更新进行中';
+    } else if (op && op.status === 'interrupted'){
+      text = op.action === 'rollback' ? '回退中断（执行器离线）' : '更新中断（执行器离线）';
+    } else if (op && op.status === 'failed'){
+      if (op.action === 'rollback'){
+        text = op.rolledBack ? '回退失败（已恢复）' : '回退失败';
+      } else {
+        text = op.rolledBack ? '更新失败（已回滚）' : '更新失败';
+      }
+    } else if (st && st.updateAvailable && st.latestVersion && staged
+      && staged.version && staged.version === st.latestVersion){
+      text = '待应用更新 v' + staged.version;
+    } else if (st && st.updateAvailable && st.latestVersion){
+      text = '有新版本 v' + st.latestVersion;
+    }
+    if (text){
+      badge.textContent = text;
+      badge.hidden = false;
+    } else {
+      badge.textContent = '';
+      badge.hidden = true;
+    }
+  }
+
+  // ---- 发现新版本弹窗与每浏览器每版本自动提示去重（localStorage 只用于提示去重） ----
+  const UPDATE_NOTIFIED_PREFIX = 'aw_update_notified_v';
+  const updateNotifiedMemory = new Set();
+  function wasUpdateNotified(version){
+    if (updateNotifiedMemory.has(version)) return true;
+    try { return localStorage.getItem(UPDATE_NOTIFIED_PREFIX + version) === '1'; } catch(e){ return false; }
+  }
+  function markUpdateNotified(version){
+    updateNotifiedMemory.add(version);
+    try { localStorage.setItem(UPDATE_NOTIFIED_PREFIX + version, '1'); } catch(e){}
+  }
+  function modalIsOpen(id){
+    const m = $(id);
+    return !!(m && m.classList.contains('open'));
+  }
+  function setModalOpen(id, open){
+    const m = $(id);
+    if (m) m.classList.toggle('open', !!open);
+  }
+  function anyModalOpen(ids){
+    return ids.some((id) => modalIsOpen(id));
+  }
+  function updateModalIsOpen(){
+    return modalIsOpen('updateModal');
+  }
+  function updateModalStagedReady(st){
+    return !!(st && st.latestVersion && st.staged && st.staged.version === st.latestVersion);
+  }
+
+  function renderUpdateModal(st){
+    if (!updateModalIsOpen()) return;
+    const s = st || state.updateStatus;
+    if (!s || !s.latestVersion) return;
+    state.updateModalVersion = s.latestVersion;
+    const title = $('updateModalTitle');
+    if (title) title.textContent = '发现新版本 v' + s.latestVersion;
+    const meta = $('updateModalMeta');
+    if (meta) meta.textContent = '当前运行 v' + (s.currentVersion || '—') + ' · 最新正式版 v' + s.latestVersion;
+    const notesEl = $('updateModalNotes');
+    // 纯文本渲染：更新说明可能来自远端 Release 正文，绝不作为 HTML 解析
+    if (notesEl) notesEl.textContent = (typeof s.releaseNotes === 'string') ? s.releaseNotes : '';
+    const primary = $('updateModalPrimary');
+    const errEl = $('updateModalErr');
+    if (primary){
+      const stagedReady = updateModalStagedReady(s);
+      if (stagedReady){
+        const executorOnline = updateExecutorOnline(s);
+        const operationRunning = updateOperationRunning(s);
+        // 弹窗主按钮只在已准备时提供「应用更新到 vX」；失败重试与下载都留在设置更新区
+        primary.textContent = '应用更新到 v' + s.latestVersion;
+        primary.dataset.action = 'apply';
+        if (operationRunning){
+          primary.disabled = true;
+          primary.title = '更新操作进行中，请稍候';
+        } else if (!executorOnline){
+          primary.disabled = true;
+          primary.title = '更新执行器未接入或离线，请按更新区的手动升级命令操作';
+        } else if (state.updateApplyBusy){
+          primary.disabled = true;
+          primary.title = '正在提交更新请求';
+        } else {
+          primary.disabled = false;
+          primary.title = '确认后由更新执行器构建并替换网关容器';
+        }
+      } else {
+        // 未准备时弹窗只负责查看更新：跳转并聚焦设置更新区，不直接下载或重试
+        primary.textContent = '查看更新';
+        primary.disabled = false;
+        primary.dataset.action = 'view';
+        primary.title = '查看软件更新与下载进度';
+      }
+      if (errEl) errEl.textContent = '';
+    }
+  }
+
+  function openUpdateModal(){
+    const s = state.updateStatus;
+    if (!s || !s.latestVersion) return;
+    if (!(s.updateAvailable || updateModalStagedReady(s))) return;
+    const modal = $('updateModal');
+    if (!modal) return;
+    state.updateModalVersion = s.latestVersion;
+    setModalOpen('updateModal', true);
+    renderUpdateModal(s);
+    const primary = $('updateModalPrimary');
+    if (primary && !primary.disabled){ try { primary.focus(); } catch(e){} }
+  }
+
+  function closeUpdateModal(){
+    setModalOpen('updateModal', false);
+    scheduleMaybeAutoShowWhatsNew();
+  }
+
+  function maybeAutoShowUpdateModal(st){
+    if (!st || !st.updateAvailable || st.relation !== 'update_available' || !st.latestVersion) return;
+    // 关闭「自动检查更新」后停止自动推送提示；仍可在更新区点「查看更新说明」手动打开
+    if (st.updateCheckEnabled === false) return;
+    if (updateOperationRunning(st)) return;
+    if (anyModalOpen(['updateModal', 'whatsNewModal', 'applyConfirm', 'rollbackConfirm'])) return;
+    if (wasUpdateNotified(st.latestVersion)) return;
+    markUpdateNotified(st.latestVersion);
+    openUpdateModal();
+  }
+
+  // ---- 「本次更新」弹窗：浏览器记录上次看到的版本（独立 localStorage key，不与发现新版本去重混用） ----
+  const UPDATE_LAST_SEEN_KEY = 'aw_update_last_seen_version';
+  const UPDATE_SEMVER_RE = /^\d+\.\d+\.\d+$/;
+  let updateLastSeenLoaded = false;
+  let updateLastSeenValue = null;
+  function readUpdateLastSeen(){
+    if (updateLastSeenLoaded) return updateLastSeenValue;
+    let raw = null;
+    try { raw = localStorage.getItem(UPDATE_LAST_SEEN_KEY); } catch(e){ raw = null; }
+    raw = (typeof raw === 'string') ? raw.trim() : '';
+    updateLastSeenValue = UPDATE_SEMVER_RE.test(raw) ? raw : null;
+    updateLastSeenLoaded = true;
+    return updateLastSeenValue;
+  }
+  function writeUpdateLastSeen(version){
+    if (!version || !UPDATE_SEMVER_RE.test(version)) return;
+    updateLastSeenValue = version;
+    updateLastSeenLoaded = true;
+    try { localStorage.setItem(UPDATE_LAST_SEEN_KEY, version); } catch(e){}
+  }
+  function whatsNewModalIsOpen(){
+    return modalIsOpen('whatsNewModal');
+  }
+  function currentWhatsNew(st){
+    if (!st || typeof st !== 'object') return null;
+    const cur = (typeof st.currentVersion === 'string') ? st.currentVersion : '';
+    const wn = (st.whatsNew && typeof st.whatsNew === 'object' && !Array.isArray(st.whatsNew)) ? st.whatsNew : null;
+    if (!cur || !wn) return null;
+    if (wn.version !== cur) return null;
+    if (typeof wn.notes !== 'string' || !wn.notes.trim()) return null;
+    return wn;
+  }
+  function renderWhatsNewModal(st){
+    if (!whatsNewModalIsOpen()) return;
+    const s = st || state.updateStatus;
+    const wn = currentWhatsNew(s);
+    if (!wn) return;
+    const title = $('whatsNewTitle');
+    if (title) title.textContent = '本次更新 · v' + wn.version;
+    const meta = $('whatsNewMeta');
+    if (meta) meta.textContent = '已更新到 v' + wn.version + (wn.appliedAt ? ' · ' + formatUpdateTime(wn.appliedAt) : '');
+    const notesEl = $('whatsNewNotes');
+    // 纯文本渲染：说明来自 Release 正文，绝不作为 HTML 解析
+    if (notesEl) notesEl.textContent = wn.notes;
+  }
+  function openWhatsNewModal(){
+    const s = state.updateStatus;
+    const wn = currentWhatsNew(s);
+    if (!wn) return;
+    const modal = $('whatsNewModal');
+    if (!modal) return;
+    setModalOpen('whatsNewModal', true);
+    renderWhatsNewModal(s);
+    const ok = $('whatsNewOk');
+    if (ok){ try { ok.focus(); } catch(e){} }
+  }
+  function closeWhatsNewModal(){
+    setModalOpen('whatsNewModal', false);
+    const cur = state.updateStatus && state.updateStatus.currentVersion;
+    if (cur) writeUpdateLastSeen(cur);
+    maybeAutoShowUpdateModal(state.updateStatus);
+  }
+  function maybeAutoShowWhatsNew(st){
+    if (!st || typeof st !== 'object') return;
+    const cur = (typeof st.currentVersion === 'string') ? st.currentVersion : '';
+    if (!UPDATE_SEMVER_RE.test(cur)) return;
+    if (anyModalOpen(['whatsNewModal', 'updateModal', 'applyConfirm', 'rollbackConfirm'])) return;
+    const seen = readUpdateLastSeen();
+    if (!seen){
+      // 新浏览器或本地记录损坏：只记录当前版本，不弹历史说明
+      writeUpdateLastSeen(cur);
+      return;
+    }
+    if (seen === cur) return;
+    if (!currentWhatsNew(st)) return; // 说明缺失或状态损坏时静默不弹
+    // 先记录已看到当前版本，避免后续轮询重复弹出
+    writeUpdateLastSeen(cur);
+    openWhatsNewModal();
+  }
+  function scheduleMaybeAutoShowWhatsNew(){
+    setTimeout(() => { maybeAutoShowWhatsNew(state.updateStatus); }, 0);
+  }
+
+  const UPDATE_MANUAL_UPGRADE_CMD = 'docker compose build --no-cache --pull && docker compose up -d';
+  const UPDATE_MANUAL_UPGRADE_UPDATER_CMD = 'docker compose --profile updater build --no-cache --pull && docker compose --profile updater up -d';
+
+  function updateExecutorOnline(st){
+    return !!(st && st.executor && st.executor.online);
+  }
+
+  function updateOperationRunning(st){
+    return !!(st && st.operation && st.operation.status === 'running');
+  }
+
+  function updatePhaseLabel(phase){
+    switch (phase){
+      case 'queued': return '等待执行器接手';
+      case 'validating': return '校验目标版本';
+      case 'downloading': return '下载官方源码包';
+      case 'verifying': return '校验源码包';
+      case 'building': return '构建本地镜像';
+      case 'inspecting': return '读取容器配置';
+      case 'replacing': return '停止并替换容器';
+      case 'starting': return '启动新容器';
+      case 'waiting_healthy': return '等待健康检查与稳定观察';
+      case 'cleaning': return '清理备份与旧镜像';
+      case 'done': return '完成';
+      case 'interrupted': return '被中断';
+      default: return phase || '处理中';
+    }
+  }
+
+  function applyConfirmIsOpen(){
+    return modalIsOpen('applyConfirm');
+  }
+
+  function rollbackConfirmIsOpen(){
+    return modalIsOpen('rollbackConfirm');
+  }
+
+  function confirmInFlight(s){
+    const active = Number(s && s.activeRequests);
+    return Number.isFinite(active) && active > 0 ? Math.floor(active) : 0;
+  }
+
+  function confirmMetaLine(s, targetLabel, version, inFlight){
+    return '当前版本 v' + ((s && s.currentVersion) || '—')
+      + ' → ' + targetLabel + ' v' + (version || '—')
+      + ' · 当前在途请求数：' + inFlight;
+  }
+
+  /** 应用/回退确认框共用打开逻辑：写入目标版本、清空错误、渲染在途数并刷新一次状态。 */
+  function openConfirmModal({ modalId, versionKey, errorKey, version, errElId, focusId, renderMeta }) {
+    state[versionKey] = version;
+    state[errorKey] = '';
+    if (!$(modalId)) { state[versionKey] = null; return; }
+    renderMeta(state.updateStatus);
+    const errEl = $(errElId);
+    if (errEl) errEl.textContent = '';
+    setModalOpen(modalId, true);
+    // 打开确认框后刷新一次状态，尽量展示最新的在途请求数
+    loadUpdateStatus().then((j) => {
+      if (j && modalIsOpen(modalId) && state[versionKey] === version) renderMeta(j);
+    });
+    const okBtn = $(focusId);
+    if (okBtn){ try { okBtn.focus(); } catch(e){} }
+  }
+
+  function closeConfirmModal(modalId, versionKey) {
+    setModalOpen(modalId, false);
+    state[versionKey] = null;
+    scheduleMaybeAutoShowWhatsNew();
+  }
+
+  function renderApplyConfirmMeta(s){
+    const meta = $('applyConfirmMeta');
+    const warn = $('applyConfirmWarn');
+    const version = state.applyConfirmVersion || (s && s.latestVersion) || '';
+    const inFlight = confirmInFlight(s);
+    if (meta) meta.textContent = confirmMetaLine(s, '目标版本', version, inFlight);
+    if (warn){
+      warn.textContent = '应用更新会由更新执行器重新校验并构建官方源码包，随后优雅停机并重启网关容器。'
+        + '重启期间连接会短暂中断，在途请求可能超时（当前在途 ' + inFlight + ' 个）。'
+        + '更新期间请勿关闭页面；服务恢复后页面会自动刷新到新版本。';
+    }
+  }
+
+  function openApplyConfirm(version){
+    const s = state.updateStatus;
+    if (!s || !version) return;
+    if (rollbackConfirmIsOpen()) return;
+    if (!s.updateAvailable || !s.latestVersion || version !== s.latestVersion) return;
+    if (!(s.staged && s.staged.version === version)) return;
+    if (!updateExecutorOnline(s) || updateOperationRunning(s)) return;
+    openConfirmModal({
+      modalId: 'applyConfirm', versionKey: 'applyConfirmVersion', errorKey: 'updateApplyError',
+      version, errElId: 'applyConfirmErr', focusId: 'applyConfirmOk', renderMeta: renderApplyConfirmMeta,
+    });
+  }
+
+  function closeApplyConfirm(){
+    closeConfirmModal('applyConfirm', 'applyConfirmVersion');
+  }
+
+  // ---- 回退到上一版本的确认框与提交（与应用确认框、发现新版本/本次更新弹窗互斥不重叠） ----
+  function renderRollbackConfirmMeta(s){
+    const meta = $('rollbackConfirmMeta');
+    const warn = $('rollbackConfirmWarn');
+    const version = state.rollbackConfirmVersion || (s && s.previousVersion) || '';
+    const inFlight = confirmInFlight(s);
+    if (meta) meta.textContent = confirmMetaLine(s, '回退到上一版本', version, inFlight);
+    if (warn){
+      warn.textContent = '回退会由更新执行器用保留的上一版本镜像按原配置重建并重启网关容器，'
+        + '成功后当前与上一版本记录互换（之后可再次切回）。'
+        + '重启期间连接会短暂中断，在途请求可能超时（当前在途 ' + inFlight + ' 个）。'
+        + '回退失败会自动恢复回退前的网关容器；服务恢复后页面会自动刷新版本。';
+    }
+  }
+
+  function openRollbackConfirm(version){
+    const s = state.updateStatus;
+    if (!s || !version) return;
+    if (!s.previousVersion || version !== s.previousVersion) return;
+    if (anyModalOpen(['applyConfirm', 'updateModal', 'whatsNewModal'])) return;
+    if (!updateExecutorOnline(s) || updateOperationRunning(s)) return;
+    if (s.rollbackAvailable === false) return;
+    openConfirmModal({
+      modalId: 'rollbackConfirm', versionKey: 'rollbackConfirmVersion', errorKey: 'updateRollbackError',
+      version, errElId: 'rollbackConfirmErr', focusId: 'rollbackConfirmOk', renderMeta: renderRollbackConfirmMeta,
+    });
+  }
+
+  function closeRollbackConfirm(){
+    closeConfirmModal('rollbackConfirm', 'rollbackConfirmVersion');
+  }
+
+  /** 应用/回退请求提交共用逻辑：POST 确认写入请求、更新错误与忙碌状态。 */
+  async function submitUpdateOperation({ endpoint, version, busyKey, errorKey, errorPrefix, modalId, versionKey, errElId }) {
+    if (state[busyKey]) return false;
+    if (!version) return false;
+    state[busyKey] = true;
+    state[errorKey] = '';
+    if (state.updateStatus) renderUpdateStatus(state.updateStatus);
+    try {
+      const r = await fetch(endpoint, {
+        method: 'POST',
+        headers: getAdminHeaders(),
+        body: JSON.stringify({ version: version, confirm: true }),
+      });
+      const j = await r.json().catch(() => null);
+      if (j && j.status && typeof j.status === 'object') renderUpdateStatus(j.status);
+      if (!r.ok || !j || j.ok !== true){
+        const emsg = (j && j.error && j.error.message) || ('HTTP ' + r.status);
+        throw new Error(emsg);
+      }
+      state[errorKey] = '';
+      closeConfirmModal(modalId, versionKey);
+      renderUpdateStatus(j);
+      return true;
+    } catch(e){
+      const msg = (e && e.message) ? e.message : String(e);
+      state[errorKey] = errorPrefix + msg;
+      const errEl = $(errElId);
+      if (errEl) errEl.textContent = msg;
+      if (state.updateStatus) renderUpdateStatus(state.updateStatus);
+      return false;
+    } finally {
+      state[busyKey] = false;
+      if (state.updateStatus) renderUpdateStatus(state.updateStatus);
+    }
+  }
+
+  function submitUpdateApply(version){
+    return submitUpdateOperation({
+      endpoint: '/api/update/apply', version,
+      busyKey: 'updateApplyBusy', errorKey: 'updateApplyError', errorPrefix: '提交应用更新失败：',
+      modalId: 'applyConfirm', versionKey: 'applyConfirmVersion', errElId: 'applyConfirmErr',
+    });
+  }
+
+  function submitUpdateRollback(version){
+    return submitUpdateOperation({
+      endpoint: '/api/update/rollback', version,
+      busyKey: 'updateRollbackBusy', errorKey: 'updateRollbackError', errorPrefix: '提交回退请求失败：',
+      modalId: 'rollbackConfirm', versionKey: 'rollbackConfirmVersion', errElId: 'rollbackConfirmErr',
+    });
+  }
+
+  function renderUpdateStatus(st){
+    if (!st || typeof st !== 'object') return;
+    state.updateStatus = st;
+    renderUpdateBadge(st);
+
+    const curEl = $('updCurrentVersion');
+    if (curEl) curEl.textContent = st.currentVersion ? 'v' + st.currentVersion : '—';
+    const latestEl = $('updLatestVersion');
+    if (latestEl) latestEl.textContent = st.latestVersion ? 'v' + st.latestVersion : '—';
+    const checkedEl = $('updCheckedAt');
+    if (checkedEl) checkedEl.textContent = st.checkedAt ? formatUpdateTime(st.checkedAt) : '尚未检查';
+    const prevEl = $('updPrevVersion');
+    if (prevEl) prevEl.textContent = st.previousVersion ? 'v' + st.previousVersion : '—';
+
+    const executorOnline = updateExecutorOnline(st);
+    const operationRunning = updateOperationRunning(st);
+    const op = (st.operation && typeof st.operation === 'object') ? st.operation : null;
+    const executorEl = $('updExecutorState');
+    if (executorEl){
+      if (executorOnline){
+        executorEl.textContent = '在线 · 心跳 ' + formatUpdateTime(st.executor.heartbeatAt);
+      } else if (st.executor && st.executor.heartbeatAt){
+        executorEl.textContent = '离线 · 上次心跳 ' + formatUpdateTime(st.executor.heartbeatAt);
+      } else {
+        executorEl.textContent = '未接入或离线';
+      }
+    }
+
+    const dl = (st && st.download) || {};
+    const latest = st.latestVersion || '';
+    const updateAvailable = !!(st.updateAvailable && latest);
+    const stagedReady = !!(updateAvailable && st.staged && st.staged.version === latest);
+    const downloading = !!(updateAvailable && dl.status === 'downloading' && dl.version === latest);
+    const failed = !!(updateAvailable && dl.status === 'failed' && dl.version === latest && dl.error);
+    const conflictBusy = operationRunning || state.updateApplyBusy || state.updateRollbackBusy;
+    const rollbackRunning = !!(op && op.status === 'running' && op.action === 'rollback');
+
+    const statusEl = $('updStatusText');
+    if (statusEl){
+      let text = '尚未检查更新';
+      let cls = '';
+      switch (st.relation){
+        case 'update_available':
+          text = '发现新版本 v' + st.latestVersion + '，当前运行 v' + st.currentVersion;
+          break;
+        case 'up_to_date':
+          text = '已是最新版本（v' + st.currentVersion + '）';
+          cls = 'ok';
+          break;
+        case 'current_newer':
+          text = '当前版本较新（本地构建 v' + st.currentVersion + ' 领先于公开仓最新版 v' + st.latestVersion + '），不提示降级';
+          break;
+        case 'no_release':
+          text = '公开仓暂无正式版发布';
+          break;
+        case 'unknown':
+          text = '版本信息无法比较';
+          cls = 'warn';
+          break;
+        default:
+          if (st.checkError) text = '尚未取得过成功的检查结果';
+      }
+      if (updateAvailable){
+        if (downloading) text += ' · 正在下载并校验更新包…';
+        else if (stagedReady) text += ' · 更新包已准备完成';
+        else if (failed) text += ' · 更新包准备失败，可重试';
+        else text += ' · 尚未准备更新包';
+        if (!cls){
+          if (stagedReady) cls = 'ok';
+          else if (downloading) cls = 'warn';
+          else if (failed) cls = 'err';
+        }
+      }
+      if (op && op.status === 'running'){
+        text += ' · 正在' + (op.action === 'rollback' ? '回退到 v' + (op.targetVersion || '—') : '应用更新到 v' + (op.targetVersion || '—'))
+          + '（' + updatePhaseLabel(op.phase) + '）… 网关可能短暂不可用';
+        cls = 'warn';
+      } else if (op && op.status === 'interrupted'){
+        text += ' · ' + (op.message || '更新操作因执行器离线被中断，等待执行器恢复心跳后刷新');
+        cls = 'warn';
+      } else if (op && op.status === 'failed'){
+        if (op.action === 'rollback'){
+          text += op.rolledBack ? ' · 上次回退失败（已恢复回退前容器）' : ' · 上次回退失败';
+        } else {
+          text += op.rolledBack ? ' · 上次更新失败（已自动回滚）' : ' · 上次更新失败';
+        }
+        cls = 'err';
+      } else if (op && op.status === 'succeeded' && op.action === 'rollback'){
+        text += ' · 已回退到 v' + (op.targetVersion || '—');
+        cls = 'ok';
+      }
+      if (st.checking){
+        text = text === '尚未检查更新' ? '正在检查更新…' : text + ' · 正在检查更新…';
+        if (!cls) cls = 'warn';
+      }
+      statusEl.textContent = text;
+      statusEl.className = 'upd-status' + (cls ? ' ' + cls : '');
+    }
+
+    const errEl = $('updError');
+    if (errEl){
+      if (st.checkError){
+        let errText = '上次检查失败：' + (st.checkError.message || '未知原因')
+          + ' · ' + formatUpdateTime(st.checkError.at || st.checkedAt);
+        if (st.lastSuccessAt) errText += ' · 仍保留上次成功结果（' + formatUpdateTime(st.lastSuccessAt) + '）';
+        errEl.textContent = errText;
+        errEl.hidden = false;
+      } else {
+        errEl.textContent = '';
+        errEl.hidden = true;
+      }
+    }
+
+    const dlErrEl = $('updDownloadError');
+    if (dlErrEl){
+      if (failed){
+        let errText = '下载准备失败：' + (dl.error.message || '未知原因') + ' · 可重试';
+        if (dl.error.at) errText += ' · ' + formatUpdateTime(dl.error.at);
+        dlErrEl.textContent = errText;
+        dlErrEl.hidden = false;
+      } else {
+        dlErrEl.textContent = '';
+        dlErrEl.hidden = true;
+      }
+    }
+
+    const dlBtn = $('updDownloadBtn');
+    if (dlBtn){
+      if (!updateAvailable){
+        dlBtn.hidden = true;
+        dlBtn.disabled = true;
+        dlBtn.textContent = '下载更新';
+        dlBtn.dataset.version = '';
+      } else if (downloading || state.updateDownloadBusy){
+        dlBtn.hidden = false;
+        dlBtn.disabled = true;
+        dlBtn.textContent = '下载中…';
+        dlBtn.dataset.version = latest;
+      } else if (stagedReady){
+        dlBtn.hidden = false;
+        dlBtn.disabled = true;
+        dlBtn.textContent = '已准备更新包';
+        dlBtn.dataset.version = latest;
+      } else if (failed){
+        dlBtn.hidden = false;
+        dlBtn.disabled = conflictBusy;
+        dlBtn.textContent = '重试下载';
+        dlBtn.dataset.version = latest;
+      } else {
+        dlBtn.hidden = false;
+        dlBtn.disabled = conflictBusy;
+        dlBtn.textContent = '下载更新';
+        dlBtn.dataset.version = latest;
+      }
+    }
+    const dlMsg = $('updDownloadMsg');
+    if (dlMsg){
+      if (stagedReady && st.staged){
+        const sha = String(st.staged.sha256 || '').slice(0, 12);
+        dlMsg.textContent = '已校验 · SHA-256 ' + sha + '… · ' + fmt(st.staged.bytes || 0) + ' 字节 · ' + formatUpdateTime(st.staged.preparedAt);
+      } else if (downloading){
+        dlMsg.textContent = '下载并校验中…';
+      } else {
+        dlMsg.textContent = '';
+      }
+    }
+    const showBtn = $('updShowNotice');
+    if (showBtn) showBtn.hidden = !(updateAvailable || stagedReady);
+
+    const checkBtn = $('updCheckNow');
+    if (checkBtn && !checkBtn.dataset.busy){
+      const checking = !!st.checking;
+      checkBtn.disabled = conflictBusy || checking;
+      checkBtn.textContent = checking ? '检查中…' : '立即检查';
+    }
+
+    // 应用更新入口：执行器离线/未接入时不出现可用按钮，改为可复制的手动升级命令
+    const applyRow = $('updApplyRow');
+    const applyBtn = $('updApplyBtn');
+    const applyMsg = $('updApplyMsg');
+    const manual = $('updManualUpgrade');
+    if (manual){
+      manual.hidden = executorOnline;
+      const cmdEl = $('updManualCmd');
+      if (cmdEl) cmdEl.textContent = UPDATE_MANUAL_UPGRADE_CMD;
+      const updaterCmdEl = $('updManualCmdUpdater');
+      if (updaterCmdEl) updaterCmdEl.textContent = UPDATE_MANUAL_UPGRADE_UPDATER_CMD;
+      const hintEl = $('updManualHint');
+      if (hintEl){
+        hintEl.textContent = '当前部署未接入更新执行器（未启用可选 updater 服务、心跳离线或非 Docker 部署），无法一键应用更新或回退。请在宿主机项目目录按部署形态执行对应命令：';
+      }
+    }
+    const applyFailed = !!(op && op.status === 'failed' && op.action !== 'rollback');
+    const retryApply = !!(applyFailed && op.targetVersion === latest);
+    if (applyRow) applyRow.hidden = !(stagedReady && executorOnline);
+    if (applyBtn){
+      if (stagedReady && executorOnline){
+        applyBtn.hidden = false;
+        applyBtn.dataset.version = latest;
+        applyBtn.dataset.retry = retryApply ? '1' : '0';
+        if (conflictBusy){
+          applyBtn.disabled = true;
+          applyBtn.textContent = state.updateApplyBusy
+            ? '提交中…'
+            : (rollbackRunning ? '回退进行中…' : '更新进行中…');
+        } else {
+          applyBtn.disabled = false;
+          applyBtn.textContent = (retryApply ? '重试应用更新到 v' : '应用更新到 v') + latest;
+        }
+      } else {
+        applyBtn.hidden = true;
+        applyBtn.disabled = true;
+        applyBtn.textContent = '应用更新';
+        applyBtn.dataset.version = '';
+        applyBtn.dataset.retry = '0';
+      }
+    }
+    if (applyMsg){
+      if (op && op.status === 'running' && op.action !== 'rollback'){
+        applyMsg.textContent = '正在应用更新（' + updatePhaseLabel(op.phase) + '）… 网关可能短暂不可用，请稍候';
+      } else if (op && op.status === 'interrupted' && op.action !== 'rollback'){
+        applyMsg.textContent = op.message || '更新操作因执行器离线被中断，等待执行器恢复心跳后刷新真实状态';
+      } else if (rollbackRunning){
+        applyMsg.textContent = '回退进行中，暂不能应用更新';
+      } else if (stagedReady && executorOnline && !conflictBusy){
+        applyMsg.textContent = retryApply
+          ? ('上次更新到 v' + latest + ' 失败，更新包仍已准备，可重试应用')
+          : ('已准备 v' + latest + '，确认后将由更新执行器构建并替换网关容器');
+      } else {
+        applyMsg.textContent = '';
+      }
+    }
+
+    // 回退到上一版本入口：仅在执行器在线且存在上一版本记录时出现；离线不展示假回退按钮
+    const prevVersion = (typeof st.previousVersion === 'string' && st.previousVersion) ? st.previousVersion : '';
+    const rollbackRow = $('updRollbackRow');
+    const rollbackBtn = $('updRollbackBtn');
+    const rollbackMsg = $('updRollbackMsg');
+    const showRollbackRow = !!(prevVersion && executorOnline);
+    if (rollbackRow) rollbackRow.hidden = !showRollbackRow;
+    if (rollbackBtn){
+      if (showRollbackRow){
+        rollbackBtn.hidden = false;
+        rollbackBtn.dataset.version = prevVersion;
+        if (conflictBusy){
+          rollbackBtn.disabled = true;
+          rollbackBtn.textContent = state.updateRollbackBusy
+            ? '提交中…'
+            : (rollbackRunning ? '回退进行中…' : '操作进行中…');
+          rollbackBtn.title = '更新或回退操作进行中，请稍候';
+        } else if (st.rollbackAvailable === false){
+          rollbackBtn.disabled = true;
+          rollbackBtn.textContent = '回退到 v' + prevVersion;
+          rollbackBtn.title = '上一版本镜像信息缺失，无法回退';
+        } else {
+          rollbackBtn.disabled = false;
+          rollbackBtn.textContent = '回退到 v' + prevVersion;
+          rollbackBtn.title = '二次确认后由更新执行器用保留的上一版本镜像重建容器（会短暂重启）';
+        }
+      } else {
+        rollbackBtn.hidden = true;
+        rollbackBtn.disabled = true;
+        rollbackBtn.textContent = '回退到上一版本';
+        rollbackBtn.dataset.version = '';
+        rollbackBtn.title = '';
+      }
+    }
+    if (rollbackMsg){
+      if (rollbackRunning){
+        rollbackMsg.textContent = '正在回退到 v' + (op.targetVersion || '—') + '（' + updatePhaseLabel(op.phase)
+          + '）… 网关可能短暂不可用，请稍候';
+      } else if (op && op.status === 'interrupted' && op.action === 'rollback'){
+        rollbackMsg.textContent = op.message || '回退操作因执行器离线被中断，等待执行器恢复心跳后刷新真实状态';
+      } else if (op && op.status === 'succeeded' && op.action === 'rollback'){
+        rollbackMsg.textContent = '已回退到 v' + (op.targetVersion || '—') + (op.finishedAt ? ' · ' + formatUpdateTime(op.finishedAt) : '');
+      } else if (showRollbackRow && st.rollbackAvailable === false){
+        rollbackMsg.textContent = '上一版本镜像信息缺失，暂无法回退';
+      } else if (showRollbackRow && !conflictBusy){
+        rollbackMsg.textContent = '保留上一版本 v' + prevVersion + '，出错时可回退';
+      } else {
+        rollbackMsg.textContent = '';
+      }
+    }
+
+    const applyErrEl = $('updApplyError');
+    if (applyErrEl){
+      let applyErrText = '';
+      if (op && op.status === 'failed' && op.action !== 'rollback'){
+        const opMessage = op.message || '未知原因';
+        applyErrText = '上次更新失败：' + opMessage;
+        if (op.rolledBack && !/自动回滚/.test(opMessage)) applyErrText += ' · 已自动回滚，旧容器已恢复';
+        if (op.backupContainer && !String(opMessage).includes(op.backupContainer)) {
+          applyErrText += ' · 相关容器：' + op.backupContainer;
+        }
+        if (op.finishedAt) applyErrText += ' · ' + formatUpdateTime(op.finishedAt);
+      } else if (state.updateApplyError){
+        applyErrText = state.updateApplyError;
+      }
+      if (applyErrText){
+        applyErrEl.textContent = applyErrText;
+        applyErrEl.hidden = false;
+      } else {
+        applyErrEl.textContent = '';
+        applyErrEl.hidden = true;
+      }
+    }
+
+    const rollbackErrEl = $('updRollbackError');
+    if (rollbackErrEl){
+      let rbErrText = '';
+      if (op && op.status === 'failed' && op.action === 'rollback'){
+        const opMessage = op.message || '未知原因';
+        rbErrText = '上次回退失败：' + opMessage;
+        if (op.rolledBack && !/恢复/.test(opMessage)) rbErrText += ' · 已恢复回退前容器';
+        if (op.backupContainer && !String(opMessage).includes(op.backupContainer)) {
+          rbErrText += ' · 相关容器：' + op.backupContainer;
+        }
+        if (op.finishedAt) rbErrText += ' · ' + formatUpdateTime(op.finishedAt);
+      } else if (state.updateRollbackError){
+        rbErrText = state.updateRollbackError;
+      }
+      if (rbErrText){
+        rollbackErrEl.textContent = rbErrText;
+        rollbackErrEl.hidden = false;
+      } else {
+        rollbackErrEl.textContent = '';
+        rollbackErrEl.hidden = true;
+      }
+    }
+
+    // 本次更新说明（升级成功后展示当前版本对应的 Release 说明，纯文本渲染）
+    const wnWrap = $('updWhatsNewWrap');
+    const wnNotes = $('updWhatsNewNotes');
+    const wnTitle = $('updWhatsNewTitle');
+    const wn = (st.whatsNew && typeof st.whatsNew === 'object' && typeof st.whatsNew.notes === 'string' && st.whatsNew.notes)
+      ? st.whatsNew : null;
+    if (wnWrap && wnNotes){
+      if (wn && (!st.currentVersion || wn.version === st.currentVersion)){
+        wnWrap.hidden = false;
+        if (wnTitle) wnTitle.textContent = '本次更新 · v' + wn.version + (wn.appliedAt ? ' · ' + formatUpdateTime(wn.appliedAt) : '');
+        wnNotes.textContent = wn.notes;
+      } else {
+        wnWrap.hidden = true;
+        wnNotes.textContent = '';
+      }
+    }
+
+    const wrap = $('updNotesWrap');
+    const notesEl = $('updNotes');
+    const titleEl = $('updNotesTitle');
+    const linkEl = $('updReleaseLink');
+    const notes = (typeof st.releaseNotes === 'string') ? st.releaseNotes : '';
+    if (wrap && notesEl){
+      if (notes){
+        wrap.hidden = false;
+        if (titleEl) titleEl.textContent = '更新说明' + (st.latestVersion ? ' · v' + st.latestVersion : '');
+        // 纯文本渲染：releaseNotes 来自远端 Release 正文，绝不作为 HTML 解析
+        notesEl.textContent = notes;
+      } else {
+        wrap.hidden = true;
+        notesEl.textContent = '';
+      }
+    }
+    if (linkEl){
+      const url = typeof st.releaseUrl === 'string' ? st.releaseUrl : '';
+      if (/^https?:\/\//i.test(url)){
+        linkEl.href = url;
+        linkEl.hidden = false;
+      } else {
+        linkEl.removeAttribute('href');
+        linkEl.hidden = true;
+      }
+    }
+
+    const toggle = $('updAutoCheck');
+    if (toggle && !state.updateToggleBusy && typeof st.updateCheckEnabled === 'boolean'){
+      toggle.checked = !!st.updateCheckEnabled;
+    }
+
+    if (applyConfirmIsOpen()){
+      renderApplyConfirmMeta(st);
+      const okBtn = $('applyConfirmOk');
+      if (okBtn) okBtn.disabled = !updateExecutorOnline(st) || updateOperationRunning(st) || state.updateApplyBusy;
+    }
+
+    if (rollbackConfirmIsOpen()){
+      renderRollbackConfirmMeta(st);
+      const okBtn = $('rollbackConfirmOk');
+      if (okBtn){
+        okBtn.disabled = !updateExecutorOnline(st) || updateOperationRunning(st) || state.updateRollbackBusy
+          || st.previousVersion !== state.rollbackConfirmVersion;
+      }
+    }
+
+    renderUpdateModal(st);
+    renderWhatsNewModal(st);
+    // 本轮触发自动刷新时不再执行自动弹窗/写入 last_seen：页面即将刷新，
+    // 这些提示会随页面卸载丢失，且会把「本次更新」误记为已看过，导致刷新后不再首次弹出。
+    const willAutoReload = maybeAutoReloadAfterUpdate(st);
+    if (!willAutoReload){
+      maybeAutoShowUpdateModal(st);
+      maybeAutoShowWhatsNew(st);
+    }
+    scheduleUpdateFastPoll(st);
+  }
+
+  // 应用/回退成功且当前版本相对页面初始渲染版本发生变化后自动刷新一次（ADR-0027 §9）；
+  // sessionStorage 按 新版本+操作ID 去重防止刷新循环，并临时记住当前 TAB 以刷新后回到原视图。
+  const UPDATE_AUTORELOAD_DONE_KEY = 'aw_update_autoreload_done';
+  const UPDATE_AUTORELOAD_TAB_KEY = 'aw_update_autoreload_tab';
+  function maybeAutoReloadAfterUpdate(st){
+    if (!st || typeof st !== 'object') return false;
+    const cur = (typeof st.currentVersion === 'string') ? st.currentVersion : '';
+    if (!UPDATE_SEMVER_RE.test(cur)) return false;
+    if (state.updateLastVersion == null){
+      state.updateLastVersion = cur;
+      return false;
+    }
+    if (cur === state.updateLastVersion) return false;
+    const op = (st.operation && typeof st.operation === 'object') ? st.operation : null;
+    if (!op || op.status !== 'succeeded') return false;
+    const key = cur + '|' + (op.id || '');
+    try {
+      if (sessionStorage.getItem(UPDATE_AUTORELOAD_DONE_KEY) === key){
+        state.updateLastVersion = cur;
+        return false;
+      }
+    } catch(e){}
+    state.updateLastVersion = cur;
+    try {
+      sessionStorage.setItem(UPDATE_AUTORELOAD_DONE_KEY, key);
+      sessionStorage.setItem(UPDATE_AUTORELOAD_TAB_KEY, state.tab || 'chat');
+    } catch(e){}
+    try { window.location.reload(); } catch(e){}
+    return true;
+  }
+
+  function stopUpdateFastPoll(){
+    if (updateFastTimer){ clearTimeout(updateFastTimer); updateFastTimer = null; }
+  }
+
+  // 更新状态轮询遇到 401：管理会话失效（例如应用更新后新网关进程的内存会话为空）。
+  // 必须停止失效的 600ms 快轮询，清掉失效 token 并回到既有管理员登录 gate；不得绕过管理权限。
+  async function handleUpdateAuthLost(){
+    stopUpdateFastPoll();
+    state.updateAuthExpired = true;
+    const hadAdmin = !!ADMIN_TOKEN || !!state.updateStatus;
+    if (ADMIN_TOKEN) setAdminToken('');
+    if (!hadAdmin || updateAuthPrompted) return;
+    updateAuthPrompted = true;
+    try {
+      const s = await getAdminSession();
+      if (s.authenticated){
+        // cookie 会话仍有效等情形：直接恢复状态加载
+        updateAuthPrompted = false;
+        state.updateAuthExpired = false;
+        loadUpdateStatus();
+        return;
+      }
+      if (s.configured){
+        showAdminLogin('settings');
+      } else {
+        const ok = await ensureAdminThen(() => {
+          // 未启用管理口令时鉴权靠调用凭据（ADMIN_TOKEN 恒为空）：
+          // 重新输入有效 API Key 后必须解除 401 守卫并恢复状态刷新。
+          updateAuthPrompted = false;
+          state.updateAuthExpired = false;
+          loadUpdateStatus();
+        }, 'settings');
+        if (!ok) updateAuthPrompted = false;
+      }
+    } catch(e){
+      updateAuthPrompted = false;
+    }
+  }
+
+  async function loadUpdateStatus(){
+    // 管理会话已失效且尚未重新登录时，不再发起 /api/update/status：
+    // 否则 15 秒轮询与 visibilitychange 会在登录 gate 弹出后继续打 401。
+    if (state.updateAuthExpired && !ADMIN_TOKEN) return null;
+    try{
+      const r = await fetch('/api/update/status', { headers: getAdminHeaders(), cache: 'no-store' });
+      if (r.status === 401){
+        await handleUpdateAuthLost();
+        return null;
+      }
+      if (!r.ok) return null;
+      const j = await r.json().catch(() => null);
+      if (!j || typeof j !== 'object' || j.ok === false) return null;
+      state.updateAuthExpired = false;
+      updateAuthPrompted = false;
+      renderUpdateStatus(j);
+      return j;
+    }catch(e){
+      return null;
+    }
+  }
+
+  // 检查/下载/校验或应用更新进行中时短暂加快轮询，结束后回到常规 15 秒刷新；
+  // 应用期间网关重启导致请求失败时保留上一状态并继续轮询，恢复后自动刷新到新版本
+  function scheduleUpdateFastPoll(st){
+    if (updateFastTimer || state.updateAuthExpired) return;
+    const checking = !!(st && st.checking);
+    const downloading = !!(st && st.download && st.download.status === 'downloading');
+    const applying = updateOperationRunning(st) || state.updateApplyBusy || state.updateRollbackBusy;
+    if (!checking && !downloading && !applying) return;
+    updateFastTimer = setTimeout(async () => {
+      updateFastTimer = null;
+      const j = await loadUpdateStatus();
+      if (j) scheduleUpdateFastPoll(j);
+      else if (!state.updateAuthExpired) scheduleUpdateFastPoll(state.updateStatus);
+    }, applying ? 600 : (checking ? 500 : 800));
+  }
+
+  function focusUpdateSection(){
+    const sec = $('updateSection');
+    if (!sec) return;
+    setTimeout(() => {
+      try { sec.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (_) { try { sec.scrollIntoView(); } catch (__) {} }
+      sec.classList.add('upd-focus');
+      setTimeout(() => { try { sec.classList.remove('upd-focus'); } catch (_) {} }, 2000);
+    }, 0);
+  }
+
+  function setUpdateToggleChecked(value){
+    const toggle = $('updAutoCheck');
+    if (toggle && typeof value === 'boolean') toggle.checked = value;
+  }
+
   // 设置页：运行时配置（ADR-0013）+ 重置本地统计
   async function loadSettings(knownSession){
     try{
@@ -4221,6 +5363,7 @@
       if (s.request_log_retention_days != null) $('setLogRetention').value = s.request_log_retention_days;
       if (s.request_log_max_mb != null) $('setLogMaxMb').value = s.request_log_max_mb;
       $('setLogCaptureSource').checked = !!s.request_log_capture_source;
+      setUpdateToggleChecked(s.update_check_enabled);
       renderBindEffective(s.bind_address, eff.bind_address || null, eff.bind_port || null);
       $('settingsMsg').textContent = '';
     }catch(e){
@@ -4307,6 +5450,212 @@
   });
   $('btnReset').onclick = ()=> resetLocalStats();
 
+  // 软件更新：开关单独即时保存（不跟随设置页底部「保存设置」），手动检查始终可用
+  $('updAutoCheck').onchange = async () => {
+    const el = $('updAutoCheck');
+    const msg = $('updToggleMsg');
+    const want = !!el.checked;
+    state.updateToggleBusy = true;
+    el.disabled = true;
+    if (msg) msg.textContent = '保存中…';
+    try{
+      const r = await fetch('/api/settings', {
+        method: 'PUT',
+        headers: getAdminHeaders(),
+        body: JSON.stringify({ update_check_enabled: want }),
+      });
+      const j = await r.json().catch(() => null);
+      if (!r.ok || !j || !j.ok){
+        throw new Error((j && j.error && j.error.message) || ('HTTP ' + r.status));
+      }
+      setUpdateToggleChecked(j.settings && j.settings.update_check_enabled);
+      if (msg) msg.textContent = '已保存 · ' + (el.checked ? '自动检查已开启' : '自动检查已关闭');
+      await loadUpdateStatus();
+    }catch(e){
+      el.checked = !want;
+      if (msg) msg.textContent = '保存失败：' + (e && e.message ? e.message : String(e));
+    }finally{
+      state.updateToggleBusy = false;
+      el.disabled = false;
+    }
+  };
+
+  $('updCheckNow').onclick = async () => {
+    const btn = $('updCheckNow');
+    const msg = $('updCheckMsg');
+    const label = btn.textContent;
+    btn.dataset.busy = '1';
+    btn.disabled = true;
+    btn.textContent = '检查中…';
+    if (msg) msg.textContent = '';
+    if (state.updateStatus){
+      state.updateStatus = { ...state.updateStatus, checking: true };
+      renderUpdateStatus(state.updateStatus);
+    }
+    try{
+      const r = await fetch('/api/update/check', { method: 'POST', headers: getAdminHeaders() });
+      const j = await r.json().catch(() => null);
+      if (!r.ok || !j || !j.ok){
+        throw new Error((j && j.error && j.error.message) || ('HTTP ' + r.status));
+      }
+      state.updateApplyError = '';
+      renderUpdateStatus(j);
+      if (msg){
+        msg.textContent = j.checkError
+          ? '本次检查未成功，已保留上次成功结果'
+          : '检查完成 · ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      }
+    }catch(e){
+      if (msg) msg.textContent = '检查请求失败：' + (e && e.message ? e.message : String(e));
+      if (state.updateStatus){
+        state.updateStatus = { ...state.updateStatus, checking: false };
+        renderUpdateStatus(state.updateStatus);
+      }
+    }finally{
+      delete btn.dataset.busy;
+      btn.textContent = label;
+      // 可用性交由状态渲染决定：冲突操作进行中或仍在检查时保持禁用，不短暂误启用
+      renderUpdateStatus(state.updateStatus);
+    }
+  };
+
+  // 下载并校验源码包：只请求后端准备到数据卷，不替换运行中的网关（应用/回退由后续执行器负责）
+  async function performUpdateDownload(version){
+    if (state.updateDownloadBusy) return null;
+    if (!version) return null;
+    state.updateDownloadBusy = true;
+    let failureMsg = '';
+    if (state.updateStatus && state.updateStatus.download){
+      // 请求在途时先把按钮/状态切到下载中，避免等待响应期间重复点击
+      state.updateStatus = {
+        ...state.updateStatus,
+        download: {
+          ...state.updateStatus.download,
+          status: 'downloading',
+          version: version,
+          error: null,
+        },
+      };
+    }
+    if (state.updateStatus) renderUpdateStatus(state.updateStatus);
+    try{
+      const r = await fetch('/api/update/download', {
+        method: 'POST',
+        headers: getAdminHeaders(),
+        body: JSON.stringify({ version: version }),
+      });
+      const j = await r.json().catch(() => null);
+      if (j && j.status && typeof j.status === 'object') renderUpdateStatus(j.status);
+      if (!r.ok || !j || j.ok !== true){
+        const emsg = (j && j.error && j.error.message) || ('HTTP ' + r.status);
+        if (j && j.status) renderUpdateStatus(j.status);
+        throw new Error(emsg);
+      }
+      return j;
+    }catch(e){
+      failureMsg = '下载准备失败：' + ((e && e.message) ? e.message : String(e));
+      return null;
+    }finally{
+      state.updateDownloadBusy = false;
+      if (state.updateStatus) renderUpdateStatus(state.updateStatus);
+      if (failureMsg && $('updDownloadMsg')) $('updDownloadMsg').textContent = failureMsg;
+    }
+  }
+
+  $('updDownloadBtn').onclick = async () => {
+    const s = state.updateStatus;
+    if (!s || !s.updateAvailable || !s.latestVersion) return;
+    if (state.updateDownloadBusy) return;
+    await performUpdateDownload(s.latestVersion);
+  };
+
+  $('updShowNotice').onclick = () => openUpdateModal();
+  $('updateModalClose').onclick = () => closeUpdateModal();
+  $('updateModalLater').onclick = () => closeUpdateModal();
+  $('whatsNewClose').onclick = () => closeWhatsNewModal();
+  $('whatsNewOk').onclick = () => closeWhatsNewModal();
+  $('updateModalPrimary').onclick = async () => {
+    const primary = $('updateModalPrimary');
+    if (!primary || primary.disabled) return;
+    const action = primary.dataset.action || 'view';
+    if (action === 'view'){
+      closeUpdateModal();
+      if (state.tab !== 'settings') switchTab('settings');
+      focusUpdateSection();
+      return;
+    }
+    if (action === 'apply'){
+      const s = state.updateStatus;
+      if (!s || !s.latestVersion) return;
+      if (!updateExecutorOnline(s) || updateOperationRunning(s)) return;
+      const version = s.latestVersion;
+      closeUpdateModal();
+      openApplyConfirm(version);
+    }
+  };
+
+  $('updApplyBtn').onclick = () => {
+    const s = state.updateStatus;
+    if (!s || !s.latestVersion) return;
+    if (!updateExecutorOnline(s) || updateOperationRunning(s) || state.updateApplyBusy) return;
+    openApplyConfirm(s.latestVersion);
+  };
+  $('applyConfirmClose').onclick = () => closeApplyConfirm();
+  $('applyConfirmCancel').onclick = () => closeApplyConfirm();
+  $('applyConfirmOk').onclick = async () => {
+    const version = state.applyConfirmVersion;
+    if (!version) return;
+    const btn = $('applyConfirmOk');
+    if (btn) btn.disabled = true;
+    try {
+      await submitUpdateApply(version);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+
+  // 回退到上一版本：入口按钮 → 二次确认框 → POST /api/update/rollback
+  $('updRollbackBtn').onclick = () => {
+    const s = state.updateStatus;
+    if (!s || !s.previousVersion) return;
+    if (!updateExecutorOnline(s) || updateOperationRunning(s) || state.updateRollbackBusy) return;
+    if (s.rollbackAvailable === false) return;
+    openRollbackConfirm(s.previousVersion);
+  };
+  $('rollbackConfirmClose').onclick = () => closeRollbackConfirm();
+  $('rollbackConfirmCancel').onclick = () => closeRollbackConfirm();
+  $('rollbackConfirmOk').onclick = async () => {
+    const version = state.rollbackConfirmVersion;
+    if (!version) return;
+    const btn = $('rollbackConfirmOk');
+    if (btn) btn.disabled = true;
+    try {
+      await submitUpdateRollback(version);
+    } finally {
+      if (btn && rollbackConfirmIsOpen()) btn.disabled = false;
+    }
+  };
+  function bindManualCopy(buttonId, msgId, getText) {
+    const btn = $(buttonId);
+    if (!btn) return;
+    btn.onclick = async () => {
+      const msg = $(msgId);
+      try {
+        const ok = await copyText(getText());
+        if (msg) msg.textContent = ok ? '已复制' : '复制失败，请手动选择命令复制';
+      } catch(e){
+        if (msg) msg.textContent = '复制失败，请手动选择命令复制';
+      }
+    };
+  }
+  bindManualCopy('updCopyManualCmd', 'updCopyManualMsg', () => UPDATE_MANUAL_UPGRADE_CMD);
+  bindManualCopy('updCopyManualCmdUpdater', 'updCopyManualMsgUpdater', () => UPDATE_MANUAL_UPGRADE_UPDATER_CMD);
+
+  $('dashUpdateBadge').onclick = () => {
+    switchTab('settings');
+    focusUpdateSection();
+  };
+
   // 仪表盘：常驻刷新与账号池入口
   $('btnDashRefresh').onclick = ()=> loadDashboard(true);
   $('btnDashAdmin').onclick = ()=> openAddAccountFlow();
@@ -4363,11 +5712,20 @@
     await loadDashboard();
     await loadUsage();
     await loadUsageBuckets();
+    await loadUpdateStatus();
+    let savedTabAfterReload = '';
+    try {
+      savedTabAfterReload = sessionStorage.getItem(UPDATE_AUTORELOAD_TAB_KEY) || '';
+      sessionStorage.removeItem(UPDATE_AUTORELOAD_TAB_KEY);
+    } catch(e){}
+    if (savedTabAfterReload && VIEWS.includes(savedTabAfterReload) && savedTabAfterReload !== 'chat'){
+      switchTab(savedTabAfterReload);
+    }
     setConn('ok');
     updateTokLive();
     setInterval(()=>{ if (!document.hidden) refreshUsageLive(); }, 60000);
-    setInterval(()=>{ if (!document.hidden) loadDashboard(); }, 15000);
-    document.addEventListener('visibilitychange', ()=>{ if (!document.hidden) loadDashboard(); });
+    setInterval(()=>{ if (!document.hidden) { loadDashboard(); loadUpdateStatus(); } }, 15000);
+    document.addEventListener('visibilitychange', ()=>{ if (!document.hidden) { loadDashboard(); loadUpdateStatus(); } });
   })();
 })();
 </script>

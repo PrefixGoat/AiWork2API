@@ -83,6 +83,8 @@ const { readBody: readBodyShared, isObj, maskSecrets, cleanDebugDumps, getAllowe
 const { ResponseHistoryManager } = require('./response-history');
 const { UsageRecorder } = require('./usage-ledger');
 const { RequestLogArchive } = require('./request-log-archive');
+const { CURRENT_VERSION } = require('./version');
+const { UpdateService } = require('./update-service');
 
 const PORT = Number(process.env.PORT || 8080);
 const AGENT = process.env.AGENT || 'coder';
@@ -280,6 +282,16 @@ function log(...a) {
   const masked = maskSecrets(formatted);
   console.log(`[bridge ${new Date().toISOString()}]`, masked);
 }
+
+// 软件更新检查（ADR-0027）：只读公开仓 Releases、受 update_check_enabled 控制、不碰容器
+const updateService = new UpdateService({
+  dataDir: DATA_DIR,
+  currentVersion: CURRENT_VERSION,
+  isEnabled: () => !!runtimeConfig.get('update_check_enabled'),
+  // 确认框展示的在途请求数：只读现有会话路由的全局在途计数，不暴露任何凭据信息
+  getActiveRequests: () => sessionRouter.getGlobalActiveRequests(),
+  log,
+});
 
 const responseHistoryManager = new ResponseHistoryManager({
   enabled: ENABLE_IN_MEMORY_CONTINUATION,
@@ -2698,9 +2710,11 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
     const write = (s) => {
       if (!fState.contentDelivered) {
         const size = Buffer.byteLength(s);
+        if (size > MAX_PENDING_FRAMES_BYTES) return;
         if (pendingBytes + size > MAX_PENDING_FRAMES_BYTES) {
-          failStream('upstream metadata buffer exceeded');
-          return;
+          // 元信息帧不是业务内容：超限时丢弃已缓冲的旧元信息，而不是中断这条流。
+          pendingFrames.length = 0;
+          pendingBytes = 0;
         }
         pendingBytes += size;
         pendingFrames.push(s);
@@ -2933,8 +2947,17 @@ function runDirectPath(req, res, parsed, keyName, failoverState = null) {
       const outDelta = { ...delta };
       if (outDelta.content === null) outDelta.content = '';
       if (REASONING === 'off') delete outDelta.reasoning_content;
-      // 剥离思考后没有任何可交付字段的空帧直接跳过：不算元信息缓冲，避免长思考误触上限/假失败。
-      if (!ch.finish_reason && Object.keys(outDelta).length === 0) return;
+      // 剥离思考后没有任何可交付字段的空帧直接跳过（content:null+reasoning 帧很常见），
+      // 不能把空 content:'' 当元信息帧缓冲，否则长思考会误触 1MB 上限并假失败。
+      const hasDeliverableDelta = Object.entries(outDelta).some(([key, value]) => {
+        if (key === 'content') return typeof value === 'string' && value.length > 0;
+        if (value == null) return false;
+        if (typeof value === 'string') return value.length > 0;
+        if (Array.isArray(value)) return value.length > 0;
+        if (typeof value === 'object') return Object.keys(value).length > 0;
+        return true;
+      });
+      if (!ch.finish_reason && !hasDeliverableDelta) return;
       // 4) 只有 role 的帧，补一个空 content，避免严格客户端渲染 null
       if (outDelta.content === undefined && !outDelta.tool_calls && Object.keys(outDelta).length) {
         // 保留 reasoning/role 等字段，但确保 content 存在
@@ -4045,6 +4068,7 @@ async function handleApiSettings(req, res) {
     log('监听地址已切换到 %s:%s', activeHost, activePort);
   }
 
+  const prevUpdateCheck = runtimeConfig.get('update_check_enabled');
   const result = runtimeConfig.update(body);
   if (!result.ok) {
     res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -4061,9 +4085,124 @@ async function handleApiSettings(req, res) {
 
   // 归档参数保存即生效：立刻按新设置清一次，别等下一次定时清理。
   requestLogArchive.cleanup();
+  // 自动检查更新开关保存即生效：关闭立即停定时器，打开补排首次检查。
+  if (runtimeConfig.get('update_check_enabled') !== prevUpdateCheck) updateService.onConfigChanged();
 
   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   return res.end(JSON.stringify(settingsPayload({ ignored: result.ignored || [] })));
+}
+
+function sendUpdateJson(res, status, payload) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(payload));
+}
+
+/**
+ * 软件更新控制面（ADR-0027 §10）：全部走管理权限前置（isAdminOnlyRoute）。
+ *   GET  /api/update/status   -> 当前版本 / 开关 / 最新版本 / 更新说明 / 检查时间与错误 /
+ *                                已准备源码包元数据（staged）与下载准备状态（download）
+ *   POST /api/update/check    -> 手动检查（30 秒内复用上次结果；关掉自动检查仍可用）
+ *   POST /api/update/download -> 手动下载并校验当前可更新版本的官方源码包（body: { version }）
+ *   POST /api/update/apply    -> 请求执行器应用已准备更新（body: { version, confirm: true }）；
+ *                                只写原子请求文件，不直接执行容器操作
+ *   POST /api/update/rollback -> 请求执行器回退到记录的上一版本（body: { version, confirm: true }）；
+ *                                只接受执行器记录的上一版本，原子写入 action=rollback 请求文件
+ * 响应一律 no-store，且不包含任何凭据、令牌或请求正文。
+ */
+function rejectUpdateMethod(req, res, allowedMethod) {
+  if (req.method === allowedMethod) return false;
+  res.setHeader('Allow', allowedMethod);
+  sendUpdateJson(res, 405, { ok: false, error: { message: 'Method Not Allowed', code: 'method_not_allowed' } });
+  return true;
+}
+
+async function readUpdateJsonBody(req, res) {
+  try {
+    return { ok: true, body: await readJsonBody(req, 4096) };
+  } catch (_) {
+    sendUpdateJson(res, 400, {
+      ok: false,
+      error: { code: 'invalid_body', message: '请求体不是合法 JSON' },
+      status: updateService.getStatus(),
+    });
+    return { ok: false };
+  }
+}
+
+function updateBodyFields(body) {
+  return {
+    version: body && typeof body.version === 'string' ? body.version : '',
+    confirm: !!(body && body.confirm === true),
+  };
+}
+
+function sendUpdateHandlerError(res, err, code, message, logFormat) {
+  log(logFormat, (err && err.code) || 'error');
+  return sendUpdateJson(res, 500, {
+    ok: false,
+    error: { code, message },
+    status: updateService.getStatus(),
+  });
+}
+
+/** 处理需要请求体的 POST：方法校验、JSON 解析与统一提交。 */
+async function handleUpdatePost(req, res, { field, errorCode, errorMessage, logFormat, invoke }) {
+  if (rejectUpdateMethod(req, res, 'POST')) return;
+  const parsed = await readUpdateJsonBody(req, res);
+  if (!parsed.ok) return;
+  const fields = updateBodyFields(parsed.body);
+  try {
+    const result = await invoke(field === 'version' ? fields.version : fields);
+    return sendUpdateJson(res, result.statusCode, result.body);
+  } catch (err) {
+    return sendUpdateHandlerError(res, err, errorCode, errorMessage, logFormat);
+  }
+}
+
+async function handleApiUpdate(req, res, url) {
+  if (url === '/api/update/status') {
+    if (rejectUpdateMethod(req, res, 'GET')) return;
+    return sendUpdateJson(res, 200, updateService.getStatus());
+  }
+  if (url === '/api/update/check') {
+    if (rejectUpdateMethod(req, res, 'POST')) return;
+    req.resume();
+    try {
+      const result = await updateService.check();
+      return sendUpdateJson(res, 200, result.status);
+    } catch (err) {
+      log('update check handler failed: %s', (err && err.code) || 'error');
+      return sendUpdateJson(res, 500, { ok: false, error: { message: '检查更新失败', code: 'update_check_failed' } });
+    }
+  }
+  if (url === '/api/update/download') {
+    return handleUpdatePost(req, res, {
+      field: 'version',
+      errorCode: 'download_failed',
+      errorMessage: '下载准备失败，请重试',
+      logFormat: 'update download handler failed: %s',
+      invoke: (version) => updateService.download({ version }),
+    });
+  }
+  if (url === '/api/update/apply') {
+    return handleUpdatePost(req, res, {
+      field: 'operation',
+      errorCode: 'apply_failed',
+      errorMessage: '提交应用更新请求失败，请重试',
+      logFormat: 'update apply handler failed: %s',
+      invoke: (fields) => updateService.apply(fields),
+    });
+  }
+  if (url === '/api/update/rollback') {
+    return handleUpdatePost(req, res, {
+      field: 'operation',
+      errorCode: 'rollback_failed',
+      errorMessage: '提交回退请求失败，请重试',
+      logFormat: 'update rollback handler failed: %s',
+      invoke: (fields) => updateService.rollback(fields),
+    });
+  }
+  return sendUpdateJson(res, 404, { ok: false, error: { message: 'not found', code: 'not_found' } });
 }
 
 function handleApiFallback(req, res) {
@@ -4433,7 +4572,8 @@ async function handleRequest(req, res) {
   const isUi = PUBLIC_UI && (url === '/' || url === '/index.html');
   // /api/usage/buckets 不在这里：它是部署级只读视图，与 /api/dashboard、/api/logs 同口径，
   // 鉴权在 handleApiUsageBuckets 内部用 authenticateDashboardReader 处理。
-  const isAdminOnlyRoute = url.startsWith('/api/admin/') || url === '/api/keys' || url === '/api/balance'
+  const isAdminOnlyRoute = url.startsWith('/api/admin/') || url.startsWith('/api/update/')
+    || url === '/api/keys' || url === '/api/balance'
     || url === '/api/fallback' || url === '/api/settings' || url === '/api/local-stats/reset';
 
   try {
@@ -4471,6 +4611,7 @@ async function handleRequest(req, res) {
       if (url === '/api/fallback') return handleApiFallback(req, res);
       if (url === '/api/local-stats/reset') return handleLocalStatsReset(req, res);
       if (url === '/api/settings') return handleApiSettings(req, res);
+      if (url.startsWith('/api/update/')) return handleApiUpdate(req, res, url);
       res.writeHead(404, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: 'not found', path: url }));
     }
@@ -4831,6 +4972,7 @@ function cleanupAgentRuntimeResources() {
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
+  updateService.stop();
   log('shutting down (%s)...', signal);
   persistState(true);
   // 账本最多攒了 30 秒的改动：先停止排新异步写盘并等在途落盘结束，再同步补刷一次。
@@ -4891,6 +5033,7 @@ if (require.main === module) {
   server.once('error', onListenError);
   server.listen(activePort, activeHost, () => {
     server.removeListener('error', onListenError);
+    updateService.start();
     log('AiWork gateway listening on http://%s:%s  agent=%s  auth=%s  keys=%d',
       activeHost, server.address().port, AGENT, AUTH_ON ? 'on' : 'OPEN', credentialsContext.keyStore.keys.size);
     log('cli bin: %s   state dir: %s', DTCODER_BIN, STATE_DIR);

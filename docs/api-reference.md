@@ -44,18 +44,98 @@ x-api-key: <key>            # Anthropic SDK 的标准写法
 | GET | `/api/keys` | ✓ | 各 Key 的请求数与 token 消耗（管理鉴权，见 ADR-0012） |
 | GET | `/api/balance` | ✓ | 读本地余额/单价与真实用量（旧接口，保留给脚本） |
 | POST | `/api/balance` | ✓ | 设置本地估算单价 / 重置统计（旧接口，页面不再调用） |
-| GET | `/api/settings` | ✓ | 运行时配置（11 项，三组，见 ADR-0013 与 [configuration.md](configuration.md#运行时设置)） |
-| PUT | `/api/settings` | ✓ | 写运行时配置；未知键回报 `ignored`，全是未知键则 400 |
+| GET | `/api/settings` | ✓ | 运行时配置（12 项，四组，见 ADR-0013 与 [configuration.md](configuration.md#运行时设置)） |
+| PUT | `/api/settings` | ✓ | 写运行时配置；未知键回报 `ignored`，全是未知键则 400。只提交 `update_check_enabled` 时保留其他配置不变 |
 | POST | `/api/local-stats/reset` | ✓ | 只重置本机统计，返回 `{ ok, usage }`；不清用量账本 |
 | GET | `/api/dashboard` | ✓ | 部署级只读仪表盘：账号池 / 积分 / 模型 / 本机统计（ADR-0009） |
 | GET | `/api/logs` | ✓ | 最近请求日志（内存环形缓冲 200 条，只收 `/v1/*`）；支持筛选参数，响应带归档状态 |
 | GET | `/api/fallback` | ✓ | 读取接入配置首选模型：`{current, source, options}` |
 | POST | `/api/fallback` | ✓ | 设置接入配置首选模型 `{model}`，空字符串=自动；未知模型 400 + 可用列表 |
+| GET | `/api/update/status` | ✓ | 软件更新状态：当前版本、开关、最新版本、更新说明、已准备包、操作与执行器心跳（管理权限，`no-store`） |
+| POST | `/api/update/check` | ✓ | 手动检查公开仓正式版 Release；30 秒内复用上次结果（管理权限） |
+| POST | `/api/update/download` | ✓ | 下载并校验当前可更新版本的官方源码包，body `{ "version": "x.y.z" }`（管理权限） |
+| POST | `/api/update/apply` | ✓ | 请求可选更新执行器应用已准备更新，body `{ "version": "x.y.z", "confirm": true }`（管理权限） |
+| POST | `/api/update/rollback` | ✓ | 请求回退到执行器记录的上一版本，body `{ "version": "x.y.z", "confirm": true }`（管理权限） |
 | GET | `/healthz` | ✗ | 纯文本 `ok`，给探活用 |
 | GET | `/status` | ✗ | JSON：运行时长、守护进程状态、登录状态 |
 | GET | `/` | ✗ | 网页控制台（`PUBLIC_UI=0` 可关闭） |
 
 `/api/dashboard`、`/api/models`、`/api/usage`、`/api/balance` 支持加 `?force=1` 跳过 60 秒缓存，强制刷新上游真实数据；`/api/logs` 与 `/api/usage/buckets` 读的是本地数据，没有缓存参数。
+
+## 软件更新接口
+
+`/api/update/*` 全部要求**管理权限**（未设置 `ADMIN_PASSWORD` 时持有有效调用凭据即可，设置后还需口令会话；规则同其他管理接口）。响应一律 `Cache-Control: no-store`，不包含任何调用凭据、上游令牌或请求正文。接口只接受版本号字符串，不接受任意 URL、镜像名、路径或构建参数；`GET /api/update/status` 不改变任何状态。详细机制见 [ADR-0027 摘要](adr/INDEX.md#adr-0027) 与 [configuration.md 的软件更新](configuration.md#软件更新)。
+
+### `GET /api/update/status`
+
+返回当前状态快照（字段可能随体积内有界截断，更新说明上限 16 KiB）：
+
+| 字段 | 说明 |
+|---|---|
+| `currentVersion` | 当前运行版本（来自镜像构建注入的 `package.json`；执行器在线时以执行器记录的当前版本为准） |
+| `updateCheckEnabled` | 运行时设置 `update_check_enabled` 的当前值 |
+| `checking` | 是否有检查正在进行（自动或手动）；进行中为 `true`，结束后恢复 `false` |
+| `latestVersion` / `latestTag` | 公开仓最新正式版本与 tag（尚未成功检查时为 `null`） |
+| `updateAvailable` / `relation` | 是否有可更新版本；`relation` 为 `update_available`（可更新）/ `up_to_date`（已是最新）/ `current_newer`（当前版本较新）/ `unchecked`（尚未检查）/ `no_release`（尚无正式版）/ `unknown` 之一 |
+| `releaseNotes` / `releaseUrl` / `publishedAt` | 最新正式版的说明（纯文本，超长截断）与发布信息 |
+| `checkedAt` / `lastSuccessAt` | 上次检查时间 / 上次成功检查时间 |
+| `checkError` | 上次检查失败原因 `{ code, message, at }` 或 `null`；失败时保留上一次成功结果 |
+| `staged` | 已准备源码包 `{ version, tag, sha256, bytes, preparedAt }` 或 `null` |
+| `download` | 下载准备状态 `{ status, version, error, startedAt, finishedAt }`（`idle` / `downloading` / `failed`） |
+| `operation` | 最近/当前应用或回退操作 `{ id, action, targetVersion, status, phase, message, startedAt, finishedAt, rolledBack, backupContainer }` 或 `null`；`status` 为 `running` / `succeeded` / `failed`，执行器离线时未完成的 `running` 会派生为 `interrupted` 并在 `message` 说明离线原因，心跳恢复后以执行器真实状态为准 |
+| `executor` | `{ online, heartbeatAt }`；心跳超过 30 秒未刷新或未启用 `updater` 时为离线 |
+| `previousVersion` / `rollbackAvailable` | 执行器记录的上一版本，以及是否保留可回退的本实例受管镜像（须同时有受管 tag 与不可变镜像 ID） |
+| `whatsNew` | 当前版本的「本次更新」说明 `{ version, notes, appliedAt }` 或 `null` |
+| `activeRequests` | 当前在途请求数，用于应用/回退二次确认框提示 |
+
+### `POST /api/update/check`
+
+手动触发检查，不受 `update_check_enabled` 开关限制，无需请求体。距上次尝试不足 30 秒时直接复用上次结果。成功返回最新状态快照（HTTP 200）；检查失败通常体现在快照的 `checkError` 中而不是 HTTP 错误；方法不对返回 405 `method_not_allowed`。
+
+### `POST /api/update/download`
+
+请求体 `{ "version": "x.y.z" }`，必须等于当前可更新版本。下载与校验只是数据卷文件操作，**不要求更新执行器在线**（未启用或心跳离线时仍可手动下载与自动准备；离线只降级应用/回退）。成功（或该版本已准备完成）返回 200 状态快照；失败返回 `{ ok: false, error: { code, message }, status }`，常见状态码与错误码：
+
+| HTTP | `error.code` | 含义 |
+|---|---|---|
+| 400 | `invalid_body` / `invalid_target_version` | 请求体不是合法 JSON，或目标版本不是当前可更新版本 |
+| 409 | `operation_in_progress` | 应用或回退进行中，暂不能准备更新包 |
+| 409 | `download_in_progress` | 已有下载准备在进行中 |
+| 409 | `no_update_available` | 当前没有可更新的版本 |
+| 409 | `target_changed` | 下载期间可更新版本发生变化，结果已丢弃 |
+| 422 / 5xx | `archive_too_large` / `archive_invalid` / `unsafe_archive` / `incomplete_archive` / `version_mismatch` / `http_error` / `rate_limited` / `network_error` / `download_timeout` / `invalid_config` / `io_error` / `persist_failed` 等 | 下载或校验失败；不会进入待应用状态，可重试 |
+
+### `POST /api/update/apply`
+
+请求体必须带目标版本与确认标记 `{ "version": "x.y.z", "confirm": true }`。只校验并原子写入数据卷内的 `update-request.json`，由可选的更新执行器接手执行，接口本身不直接操作容器。成功返回 200，响应体为状态快照外加 `request: { schemaVersion, id, action, targetVersion, requestedAt }`；失败返回 `{ ok: false, error: { code, message }, status }`：
+
+| HTTP | `error.code` | 含义 |
+|---|---|---|
+| 400 | `confirmation_required` | 缺少 `confirm: true` |
+| 400 | `invalid_target_version` | 版本格式非法，或不是当前可更新版本 |
+| 409 | `operation_in_progress` | 已有应用或回退操作进行中 |
+| 409 | `executor_unavailable` | 更新执行器未启用或不在线；请按更新区的手动升级命令操作 |
+| 409 | `no_update_available` | 当前没有可更新的版本 |
+| 409 | `download_in_progress` | 更新包正在下载准备中 |
+| 409 | `update_not_staged` | 更新包尚未准备完成或校验失败 |
+| 500 | `persist_failed` | 写入请求文件失败（检查数据卷权限） |
+
+### `POST /api/update/rollback`
+
+请求体 `{ "version": "x.y.z", "confirm": true }`，目标只能是执行器记录的上一版本。成功返回 200（状态快照 + `request`）；失败错误码：
+
+| HTTP | `error.code` | 含义 |
+|---|---|---|
+| 400 | `confirmation_required` / `invalid_target_version` | 未确认或版本格式非法 |
+| 409 | `operation_in_progress` | 已有应用或回退操作进行中 |
+| 409 | `executor_unavailable` | 更新执行器未启用或不在线 |
+| 409 | `no_previous_version` | 当前没有可回退的上一版本 |
+| 409 | `rollback_target_mismatch` | 目标不是执行器记录的上一版本 |
+| 409 | `previous_image_missing` | 上一版本镜像信息缺失 |
+| 409 | `previous_image_untrusted` | 上一版本镜像不属于本实例受管镜像（可能已被替换或来自其他实例），拒绝回退 |
+| 500 | `persist_failed` | 写入请求文件失败 |
+
+所有 `/api/update/*` 接口方法不对时返回 405 `method_not_allowed`；未知子路径返回 404 `not_found`。
 
 ## 模型名怎么填
 

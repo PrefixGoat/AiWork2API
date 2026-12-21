@@ -29,6 +29,7 @@
 | **用量统计** | `usage-state.json` 仅保存按模型与 Key 分组的累计 token 用量、请求次数、成本估算和展示名称；**默认严禁持久化任何聊天正文、提示词原文或首条消息文字摘要**。 |
 | **服务端响应历史** | 可选服务端历史续接为**纯内存状态**（`ENABLE_IN_MEMORY_CONTINUATION=1`），严格按调用凭据隔离，并具备 LRU 容量淘汰（默认 500 条）与 TTL 到期淘汰（默认 3600 秒）；服务进程重启后自动重置，不进行跨重启磁盘持久化。 |
 | **调试抓包** | 调试抓包默认处于关闭状态（`DEBUG_DUMP=0`）；开启后受最大文件数（`DEBUG_DUMP_MAX_FILES`）、总字节数上限（`DEBUG_DUMP_MAX_BYTES`）与到期清理（`DEBUG_DUMP_MAX_AGE_SEC`）的有界自动收割保护。compose 部署默认 50 个 / 50 MiB / 86400 秒；裸机不设这三个变量时取代码默认 100 个 / 10 MiB / 86400 秒。 |
+| **软件更新状态** | 数据卷内 `update-state.json`、`updates/`、`update-request.json`、`update-executor.json` 只保存版本号、检查时间与错误类别、更新说明（超过 16 KiB 截断）、源码包校验值与操作状态，不含调用凭据、上游令牌或请求正文。更新检查只向公开仓 `PrefixGoat/AiWork2API` 的正式版 Release 发匿名条件 GET，不携带账号、用量或本机配置；只有显式启用可选 `updater` 服务时，才由该服务访问 Docker socket 完成容器替换。 |
 | **运行与访问日志** | 输出请求时间、客户端 IP、路由路径、HTTP 状态码及耗时；日志中对 API Key、Bearer Token、管理密码等敏感凭据做强制脱敏掩码（如 `sk-abc***`）。 |
 
 ## 查询、删除及撤回

@@ -26,6 +26,9 @@ services:
     container_name: ${CONTAINER_NAME:-aiwork}
     restart: unless-stopped
     environment:
+      # 容器名（与 container_name / updater 保持一致）：网关据此派生本实例受管更新镜像标识，
+      # 多实例（如 CONTAINER_NAME=aiwork-2）必须与执行器拿到同一个值，否则回退镜像无法识别。
+      CONTAINER_NAME: "${CONTAINER_NAME:-aiwork}"
       # ADR-0012：默认不设管理口令 —— 管理权限随调用凭据授予，页面打开即用。
       # 需要加固时（例如把端口映射到公网）取消下面一行的注释并设置 ADMIN_PASSWORD。
       # ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
@@ -73,6 +76,11 @@ services:
       REASONING: "${REASONING:-off}"
       MAX_SESSIONS: "${MAX_SESSIONS:-50}"
 
+      # 软件更新（ADR-0027）：是否自动检查公开仓正式版并自动准备源码包。
+      # 这里只提供 update_check_enabled 的初始默认值；设置页保存后以 gateway-config.json 为准。
+      # 关闭后仍可在控制台手动「立即检查」、下载与应用更新。
+      UPDATE_CHECK_ENABLED: "${UPDATE_CHECK_ENABLED:-1}"
+
       # 状态与持久化
       STATE_PATH: /data/usage-state.json
 
@@ -100,6 +108,35 @@ services:
       timeout: 5s
       start_period: 15s
       retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  # 可选：软件更新执行器（ADR-0027）。默认不启动，显式启用：
+  #   docker compose --profile updater up -d --build
+  # 复用同一个网关镜像，只挂数据卷与 docker.sock，不监听端口；主网关 aiwork 不挂 socket。
+  updater:
+    image: aiwork-gateway:latest
+    profiles: ["updater"]
+    container_name: ${CONTAINER_NAME:-aiwork}-updater
+    command: ["updater"]
+    restart: unless-stopped
+    # 执行器不监听任何网络端口，复用镜像内置的 /healthz 探测会必然失败；显式禁用避免真实 Compose 下被判 unhealthy
+    healthcheck:
+      disable: true
+    environment:
+      GATEWAY_DATA_DIR: /data
+      # 要操作的网关容器名（与 aiwork 服务的 container_name 保持一致）
+      CONTAINER_NAME: "${CONTAINER_NAME:-aiwork}"
+      UPDATE_DOCKER_ENDPOINT: "${UPDATE_DOCKER_ENDPOINT:-unix:///var/run/docker.sock}"
+      # 心跳、稳定观察窗口（毫秒）；默认 10 秒 / 30 秒
+      UPDATE_EXECUTOR_HEARTBEAT_MS: "${UPDATE_EXECUTOR_HEARTBEAT_MS:-10000}"
+      UPDATE_EXECUTOR_STABLE_WINDOW_MS: "${UPDATE_EXECUTOR_STABLE_WINDOW_MS:-30000}"
+    volumes:
+      - gateway-data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
     logging:
       driver: json-file
       options:

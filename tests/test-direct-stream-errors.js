@@ -153,6 +153,45 @@ async function main() {
     assert.match(text, /stream_interrupted/, '深嵌套错误帧应返回兜底错误而不是挂起');
     assert.match(text, /deep error/);
   }, { MAX_ACCOUNT_ATTEMPTS: '1' });
+  // 下思考模型常见的 content:null + reasoning 空帧在 REASONING=off 下必须直接跳过，
+  // 不能把空 content:'' 当成元信息帧堆到 1MB 上限导致合法长思考被误判流中断。
+  await withGateway(async ({ mock, post, calls, json }) => {
+    mock.setHandler(chat, (_, res) => {
+      res.writeHead(200, headers);
+      let body = '';
+      for (let i = 0; i < 12000; i++) {
+        body += 'data: {"choices":[{"delta":{"content":null,"reasoning_content":"思考片段"}}]}\n\n';
+      }
+      body += delta({ content: 'final answer' }) + done;
+      res.end(body);
+    });
+    const text = await (await post(chat)).text();
+    assert.equal(calls().length, 1);
+    assert.match(text, /final answer/);
+    assert.doesNotMatch(text, /metadata buffer|stream_interrupted/);
+    assert.match(text, /\[DONE\]/);
+    const totals = await json('/api/usage/buckets');
+    assert.deepEqual([totals.requests, totals.errors], [1, 0]);
+  });
+  // 上游正文前反复发送只带 role 的元信息帧时，不能因缓冲超限中断正常流。
+  await withGateway(async ({ mock, post, calls, json }) => {
+    mock.setHandler(chat, (_, res) => {
+      res.writeHead(200, headers);
+      let body = '';
+      for (let i = 0; i < 16000; i++) {
+        body += 'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n';
+      }
+      body += delta({ content: 'final answer' }) + done;
+      res.end(body);
+    });
+    const text = await (await post(chat)).text();
+    assert.equal(calls().length, 1, '元信息超限不得触发失败换号');
+    assert.match(text, /final answer/);
+    assert.doesNotMatch(text, /metadata buffer|stream_interrupted/);
+    assert.match(text, /\[DONE\]/);
+    const totals = await json('/api/usage/buckets');
+    assert.deepEqual([totals.requests, totals.errors], [1, 0]);
+  });
   console.log('✓ cut/reset/mid/split (3 protocols), reasoning/tool delivery, finish boundary, truncated/null/deep frame, no migration, failover');
 }
 main().catch(err => { console.error(err); process.exitCode = 1; });

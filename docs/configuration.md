@@ -46,7 +46,7 @@
 | `STATE_PATH` | `/data/usage-state.json` | 本机累计计数器，可被「重置本机统计」清零 |
 | `USAGE_BUCKETS_PATH` | 与 `STATE_PATH` 同目录的 `usage-buckets.json` | 用量账本；清空统计不清它（ADR-0017） |
 | `TRUST_PROXY` | `0` | 反代后面设为 `1`，按 `X-Forwarded-For` 记录真实来源 |
-| `CONTAINER_NAME` | `aiwork` | compose 的容器名（Caddy 容器为 `<CONTAINER_NAME>-caddy`）；同机跑多个实例时改掉，否则会撞名。只影响容器命名，`docker compose exec aiwork` 仍按服务名寻址 |
+| `CONTAINER_NAME` | `aiwork` | compose 的容器名（Caddy 容器为 `<CONTAINER_NAME>-caddy`）；同机跑多个实例时改掉，否则会撞名。compose 会把同一个值注入 `aiwork` 与 `updater` 服务，网关与执行器据此派生本实例的受管镜像实例标识（决定更新/回退镜像标签与回退可用性），多实例部署必须保持两边一致；`docker compose exec aiwork` 仍按服务名寻址 |
 | `AGENTIX_HOST_STATE_DIR` | `~/.local/share/agentix` | **宿主机**上官方 CLI 登录态目录，只读挂到容器 `/accounts/default`。Windows 上通常填 `C:/Users/你的用户名/.agentix`；`quickstart.sh` 与 `quickstart.ps1` 会按探测结果写入 `.env`。与裸机的 `AGENTIX_STATE_DIR` 不是同一个东西：后者是进程自己读的目录 |
 
 ## 监听地址与容器健康检查
@@ -114,6 +114,88 @@
 
 > 页面把监听拆成「监听 IP」「容器内端口」「容器外端口」三行；配置里前两者仍是同一个 `bind_address` 字段（`主机[:端口]`，API 与脚本照旧可用）。容器内不要填具体网卡 IP，改容器端口要把 compose 的 `CONTAINER_PORT` 与发布映射一起改（ADR-0018 的修订）。
 
+### 软件更新
+
+| 设置项 | 键 | 默认 | 生效方式 |
+|---|---|---|---|
+| 自动检查更新 | `update_check_enabled` | true | 立即生效（关闭只停自动检查、自动下载与提示，手动「立即检查」、手动下载与手动应用仍可用；手动下载只操作数据卷、不要求执行器在线，应用/回退仍要求执行器在线。已展示的新版本徽标是已知状态的记录，不主动推送） |
+
+自动检查在启动稍后首次执行（延迟 5 秒）、之后每 6 小时一次，只对公开仓 `PrefixGoat/AiWork2API` 的正式版 Release（`vMAJOR.MINOR.PATCH`，忽略草稿、预发布与非法 tag）发匿名条件 GET（带 ETag），不携带任何本机信息或凭据；单次超时 15 秒、响应上限 1 MiB，更新说明按 16 KiB 截断保存。手动检查 30 秒内复用上次结果，避免连点触发 GitHub 匿名限流；检查失败只在更新区显示原因与时间，保留上次成功结果，不影响转发与用量。
+
+环境变量覆盖（`.env` 或进程环境，仅作为初始值或用于测试/镜像场景）：
+
+| 变量 | 默认 | 含义 |
+|---|---|---|
+| `UPDATE_CHECK_ENABLED` | `1` | `update_check_enabled` 的初始默认值；`1` / `true` 为开，其余为关。设置页保存过 `gateway-config.json` 后以配置为准 |
+| `UPDATE_SOURCE_API_BASE` | `https://api.github.com` | 公开仓 Releases API 基地址（测试用本地模拟服务覆盖） |
+| `UPDATE_SOURCE_DOWNLOAD_BASE` | `https://github.com` | 源码包下载基地址（测试用本地模拟服务覆盖） |
+| `UPDATE_SOURCE_REPO` | `PrefixGoat/AiWork2API` | 更新源仓库（`owner/repo`），仅测试或镜像场景覆盖 |
+| `GATEWAY_VERSION` | （空） | 覆盖网关上报的当前版本（`MAJOR.MINOR.PATCH`）；默认读取镜像内 `package.json`。仅影响状态展示与更新比较口径，不改变实际运行版本，一般无需设置 |
+| `UPDATE_CHECK_INTERVAL_MS` | `21600000` | 自动检查周期（6 小时） |
+| `UPDATE_CHECK_STARTUP_DELAY_MS` | `5000` | 启动后首次自动检查的延迟 |
+| `UPDATE_CHECK_MIN_INTERVAL_MS` | `30000` | 手动检查节流窗口，窗口内直接复用上次结果 |
+| `UPDATE_CHECK_TIMEOUT_MS` | `15000` | 单次检查请求超时 |
+| `UPDATE_DOWNLOAD_TIMEOUT_MS` | `60000` | 源码包下载超时 |
+| `UPDATE_DOWNLOAD_MAX_BYTES` | `20971520` | 源码包下载大小上限（20 MiB） |
+| `UPDATE_ARCHIVE_MAX_UNPACKED_BYTES` | `67108864` | 源码包解压后大小上限（64 MiB） |
+| `UPDATE_EXECUTOR_OFFLINE_MS` | `30000` | 心跳超过该时长未刷新视为执行器离线 |
+| `UPDATE_APPLY_PENDING_TIMEOUT_MS` | `600000` | 应用/回退请求等待执行器接手的兜底超时（10 分钟） |
+
+更新状态与暂存文件都在数据卷内：`update-state.json`（检查结果与已准备包元数据）、`updates/`（只保留最新一份已校验源码包）、`update-request.json`（应用/回退请求）、`update-executor.json`（执行器心跳与操作状态）。缺失或损坏时按「尚未检查」降级，不阻塞启动；备份或迁移数据卷时随卷复制即可。
+
+### 应用更新（可选更新执行器）
+
+源码包准备完成后，Docker Compose 部署可以启用可选的 `updater` 服务，在控制台二次确认后由它重新校验官方源码包、构建版本镜像并替换网关容器（失败不伪报成功，基础失败会恢复旧容器）：
+
+```bash
+docker compose --profile updater up -d --build
+```
+
+- 不启用 `updater` 时，默认只启动 `aiwork` 单服务，行为与之前一致；启用后才额外启动 `updater` 容器（名称 `<CONTAINER_NAME>-updater`，随 `CONTAINER_NAME` 变化）。
+- `updater` 复用同一个 `aiwork-gateway:latest` 镜像，以 `updater` 命令启动独立执行器进程；只挂载 `gateway-data:/data` 与 `/var/run/docker.sock`，不发布任何端口、不监听网络。`docker-compose.yml` 对该服务显式设置 `healthcheck: disable: true`：镜像内置的 `/healthz` 探活只适用于监听端口的网关，执行器不监听任何端口，禁用后真实 Compose 不会把它误判为 unhealthy。主网关 `aiwork` 服务不挂载 Docker socket，也不调用 git 或 docker CLI。
+- 网关与执行器只通过数据卷文件通信：网关写 `update-request.json`，执行器写 `update-executor.json`（心跳 + 操作状态 + 当前/上一版本与本次更新说明），心跳默认每 10 秒刷新、超过 30 秒未刷新视为离线。
+- 执行器不信任网关暂存的源码包：处理应用请求时自行按目标版本从公开仓获取 Release 元数据并下载官方源码包（仅 HTTPS，本地回环测试端点除外），校验包内 `package.json` 版本与构建必需文件后安全解包、构建带版本号的唯一镜像，再优雅停机、保留旧容器为备份、以原容器配置（环境变量、数据卷挂载、端口映射、网络、重启策略与标签）创建并启动同名新容器；通过健康检查并稳定运行 30 秒后才认定成功，失败自动回滚到旧容器。成功后保留上一版本镜像，可在控制台二次确认后「回退到 vX」；回退失败自动恢复回退前容器。
+- 未启用执行器、心跳离线、systemd 或裸机非 Docker 部署时，更新区不会出现可用的「应用更新/回退」按钮，而是同时列出两种可复制的手动升级命令（未启用 `updater` 与已启用 `updater` 带 `--profile updater` 的版本），并说明当前部署未接入更新执行器。检查与「下载更新」不依赖执行器在线（只读写数据卷文件），离线时仍可手动下载准备；只有应用/回退接口返回明确 `409 executor_unavailable`。
+- 执行器配置环境变量：
+
+| 变量 | 默认 | 含义 |
+|---|---|---|
+| `CONTAINER_NAME` | `aiwork` | 要操作的网关容器名，须与 `aiwork` 服务的容器名一致（compose 会把同一个 `.env` 值注入网关与执行器，用于派生相同的受管镜像实例标识） |
+| `GATEWAY_DATA_DIR` | `/data` | 共享数据卷挂载点（与网关一致） |
+| `UPDATE_DOCKER_ENDPOINT` | `unix:///var/run/docker.sock` | Docker Engine 端点（未设时回退 `DOCKER_HOST`；测试可覆盖为本地 HTTP 端点） |
+| `UPDATE_EXECUTOR_HEARTBEAT_MS` | `10000` | 心跳刷新周期 |
+| `UPDATE_EXECUTOR_POLL_MS` | `1000` | 轮询请求文件的间隔 |
+| `UPDATE_EXECUTOR_STOP_TIMEOUT_MS` | `15000` | 旧容器优雅停机等待上限 |
+| `UPDATE_EXECUTOR_CREATE_TIMEOUT_MS` | `60000` | 创建新容器请求（Docker Engine `POST /containers/create`）超时；响应丢失/超时也会按目标容器名检测并清理已创建的新容器后回滚 |
+| `UPDATE_EXECUTOR_STABLE_WINDOW_MS` | `30000` | 健康检查通过后的稳定观察窗口 |
+| `UPDATE_EXECUTOR_HEALTH_POLL_MS` | `1000` | 健康检查轮询间隔 |
+| `UPDATE_EXECUTOR_HEALTH_TIMEOUT_MS` | `60000` | 等待新容器通过健康检查的上限 |
+| `UPDATE_EXECUTOR_BUILD_TIMEOUT_MS` | `900000` | 本地构建新镜像的超时（15 分钟） |
+| `UPDATE_EXECUTOR_DOWNLOAD_TIMEOUT_MS` | `120000` | 执行器下载官方源码包的超时 |
+| `UPDATE_EXECUTOR_CHECK_TIMEOUT_MS` | `15000` | 执行器查询 Release 元数据的超时 |
+| `UPDATE_EXECUTOR_MAX_ARCHIVE_BYTES` | `20971520` | 执行器下载源码包大小上限（20 MiB） |
+| `UPDATE_EXECUTOR_MAX_UNPACKED_BYTES` | `67108864` | 执行器解压后大小上限（64 MiB） |
+| `UPDATE_EXECUTOR_LATE_IMAGE_CLEANUP_MS` | `max(300000, 构建超时+60000)` | 构建失败/中断后延迟打标镜像的补删宽限；超期且确认已删除或已过宽限才丢弃待清理标记 |
+| `UPDATE_EXECUTOR_WORK_DIR` | （空，默认执行器私有临时目录） | 覆盖解包/构建上下文工作目录；默认在执行器私有 `os.tmpdir()` 下按数据目录+容器名隔离（不与网关共享数据卷），仅测试或特殊部署覆盖 |
+
+执行器同样识别 `UPDATE_SOURCE_API_BASE`、`UPDATE_SOURCE_DOWNLOAD_BASE`、`UPDATE_SOURCE_REPO`，默认值与网关一致，仅用于测试或镜像场景。
+- 镜像与回退安全：更新/回退镜像标签包含由 `CONTAINER_NAME` 派生的实例标识，历史受管镜像的清理只处理本实例受管标签；首次应用会把旧容器镜像按不可变镜像 ID 纳管为本实例受管标签，回退只接受记录的上一版本、校验镜像属于本实例受管镜像并按不可变 ID 创建容器（不把 `aiwork-gateway:latest` 等可变 tag 当依据）。
+- 安全提示：`/var/run/docker.sock` 等价于宿主机 root 权限，只应挂给独立且不对外监听端口的 `updater` 服务；不要把它加到主网关 `aiwork` 服务上，也不要让 `updater` 暴露端口。
+
+### 手动升级路径
+
+控制台的一键「应用更新 / 回退」只适用于启用了 `updater` 的 Docker Compose 部署。其他形态沿用宿主机手工升级，控制台仍显示当前版本与手动升级命令：
+
+| 部署形态 | 手动升级方式 |
+|---|---|
+| Docker Compose（默认单服务，未启用 `updater`） | 在项目目录执行 `docker compose build --no-cache --pull && docker compose up -d`（更新区列出的未启用 updater 命令） |
+| Docker Compose（已启用 `updater`） | 手工升级时连同执行器一起重建：`docker compose --profile updater build --no-cache --pull && docker compose --profile updater up -d`（更新区列出的已启用 updater 命令，避免执行器仍是旧镜像） |
+| Linux systemd 裸机 | 用新版本源码替换安装目录的 `src/`、根目录 `package.json`（以及有变化的 `scripts/`），保留 `data/` 与 `~/.config/aiwork-gateway.env`，然后 `systemctl --user restart aiwork-bridge`；`package.json` 必须在 `src/` 上一级供 `src/version.js` 读取版本，缺失会回落 `0.0.0`；控制台只显示当前版本与手动升级说明，不提供应用/回退按钮 |
+| Windows 原生 Node | 用新版本源码替换仓库文件（含根目录 `package.json`），保留 `.env.windows` 与 `data-windows\`，重新运行 `powershell -ExecutionPolicy Bypass -File scripts\start-windows.ps1`；同样不提供应用/回退按钮 |
+
+> 手工 `docker compose build` 会按宿主机项目目录的本地源码重建镜像，版本按本地 `package.json` 判定；控制台一键应用后的镜像来自公开 Release 源码包。两种方式都可以，但不要在更新进行中同时手工重建容器。
+> 发布更新时须同步递增 `package.json` 版本号并创建同版本的 GitHub Release（tag 形如 `v1.3.0`）；只打 tag 不改版本号会让控制台把已发布版本误报为可更新或无法识别。
+
 ## 两种上游模式
 
 `UPSTREAM` 切的是两套截然不同的后端，这是全项目最省钱的一个开关。
@@ -174,6 +256,7 @@ aiworkcn login
 PREFIX="$HOME/.local/share/aiwork-gateway"
 mkdir -p "$PREFIX/data" "$PREFIX/src" "$PREFIX/scripts" ~/.config/systemd/user
 cp -R src/. "$PREFIX/src/" && cp -R scripts/. "$PREFIX/scripts/"
+cp package.json "$PREFIX/package.json"     # src/version.js 从 ../package.json 读取当前版本
 
 # 4) 写配置
 cp .env.example ~/.config/aiwork-gateway.env
@@ -210,6 +293,8 @@ journalctl --user -u aiwork-bridge -f
 > 别用 `sed -i "s|/opt/aiwork-gateway|$PREFIX|g"` 批量替换：路径里一旦有 `&` 或反斜杠，会被当成反向引用或转义。手工改这两行更稳。
 
 `systemd/aiwork-bridge.service` 的 `EnvironmentFile` 指向 `%h/.config/aiwork-gateway.env`，所以环境变量改完要 `systemctl --user restart aiwork-bridge` 才生效。
+
+裸机部署没有可选的 `updater` 服务，也没有 Docker socket：控制台的「软件更新」只显示当前版本、检查结果与手动升级说明，不会出现一键应用或回退按钮。更新区给的手动命令以 Docker Compose 为例，裸机请按上文「手动升级路径」替换源码并重启服务；`UPDATE_CHECK_ENABLED` 仍可控制是否自动检查公开仓新版本。
 
 ## Windows 原生 Node
 
@@ -253,3 +338,5 @@ powershell -ExecutionPolicy Bypass -File scripts\start-windows.ps1 -SkipLoginChe
 两点与 Docker 部署不同：容器用的 `AGENTIX_HOST_STATE_DIR` 在这里没有意义，裸机直接读 `AGENTIX_STATE_DIR`；`data-windows\api-keys.json` 一旦存在，其中保存的调用凭据优先于 `.env.windows` 的 `API_KEYS`，脚本打印的 key 取自该文件。
 
 PowerShell 5.1 的 `Start-Process` 遇到同一变量同时存在大小写两种写法（例如 `HTTP_PROXY` 与 `http_proxy`）会报错，脚本启动前会在当前进程里去掉重复的小写形式，不改系统环境变量。
+
+Windows 原生 Node 部署同样没有更新执行器：控制台只显示当前版本、检查结果与手动升级说明（更新区显示的 Docker 命令仅作参考，裸机请按上文「手动升级路径」替换源码后重新运行 `scripts\start-windows.ps1`），不提供一键应用或回退。

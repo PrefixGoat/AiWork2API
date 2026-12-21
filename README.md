@@ -135,6 +135,7 @@ powershell -ExecutionPolicy Bypass -File scripts\start-windows.ps1
 - 三种协议共用同一条调度链路：Chat Completions 原生支持，Responses（Codex）与 Messages（Claude Code）分别通过适配层转换
 - 新会话由**账号池**轮询分配可用账号，已有会话沿用已绑定的账号；网关支持在响应内容输出前自动换号重试，重试次数受上限控制（ADR-0004）
 - **用量账本**按小时或天汇总，支持按账号、模型和调用凭据分组统计；日常管理可在控制台的六个标签页内完成
+- 控制台「设置」页提供**软件更新**：查看当前版本、自动检查公开仓正式版并准备源码包；启用可选 `updater` 服务后可在二次确认后一键应用与回退（见[软件更新](#软件更新)）
 - 服务端口**默认仅向本机开放**：Docker 部署时容器内监听 `0.0.0.0`、宿主机端口绑定 `127.0.0.1`；裸机部署时进程默认监听 `127.0.0.1`，防止服务意外暴露至公网
 
 默认采用 `UPSTREAM=direct` 直连上游；`agent` 为需显式开启的实验模式，两者的开销差异与安全边界见 [docs/configuration.md](docs/configuration.md#两种上游模式)。
@@ -218,10 +219,33 @@ docker compose logs aiwork | grep '\[access\]' # 只看访问日志（一行一�
 curl http://127.0.0.1:8080/status              # 守护进程 / 登录状态 / 模型数
 docker compose restart aiwork                  # 重启
 docker compose up -d                           # 改了 .env 后（restart 不会重读 env_file）
-docker compose build --no-cache --pull && docker compose up -d   # 升级
+docker compose build --no-cache --pull && docker compose up -d   # 手动升级（未启用 updater 时）
 ```
 
 **备份**：运行时配置、用量账本、账号配置与已持久化的刷新令牌均存放在数据卷内，迁移时整卷复制即可。`docker compose down` 不会删除数据卷；`down -v` 会一并删除数据卷，届时账号需重新授权或导入。宿主机的 CLI 登录态采用绑定挂载，不在数据卷内。
+
+### 软件更新
+
+控制台「设置」页的「软件更新」区块是唯一的开关与操作入口：显示当前版本（构建时注入的 `package.json` 版本，本版为 `1.3.0`）、公开仓最新正式版、上次检查时间与失败原因、更新说明与已准备的源码包。发现新版本时仪表盘头部出现可点击的状态徽标，并在每个浏览器里自动弹出一次提示；升级成功后首次打开控制台会显示「本次更新」说明。
+
+- **检查与准备**：开启「自动检查更新」（运行时设置 `update_check_enabled`，默认开启）后，网关在启动稍后首次、之后每 6 小时检查公开仓 `PrefixGoat/AiWork2API` 的正式版 Release（`vMAJOR.MINOR.PATCH`，忽略草稿、预发布与非法 tag），只发匿名条件 GET（带 ETag），不携带本机信息或凭据；发现更高版本会自动下载并校验官方源码包到数据卷（只保留最新一份），准备过程不改变正在运行的网关。也可随时点「立即检查」（30 秒内复用上次结果）；检查失败只在更新区显示原因与时间，保留上次成功结果，不影响对话、转发与用量。
+- **开关语义**：关闭后网关不再后台访问 GitHub、不自动下载与提示；手动「立即检查」「下载更新」「应用更新」「回退」仍可用（下载准备只操作数据卷、不要求执行器在线；应用/回退要求执行器在线）。开关保存在运行时配置 `gateway-config.json`，跨浏览器与重启一致，只有管理权限可修改。
+- **一键应用与回退**：Docker Compose 部署可显式启用独立的可选更新执行器 `updater`：
+
+```bash
+docker compose --profile updater up -d --build   # 启用可选更新执行器
+```
+
+  启用后点「应用更新到 vX」需二次确认（显示当前版本、目标版本与当前在途请求数，并提示会重启网关、短暂中断连接、在途请求可能超时）。确认后由执行器自行从公开仓校验官方源码包、本地构建带版本号的镜像、优雅停机，再以保留原容器配置（环境变量、数据卷挂载、端口映射、网络、重启策略与标签）的新容器替换；新容器通过健康检查并稳定运行 30 秒后才认定成功，失败自动回滚到旧容器并在更新区说明原因。成功后保留上一版本，可二次确认后「回退到 vX」，回退失败会自动恢复到回退前的版本。
+- **安全边界**：只有独立、不监听任何网络端口的 `updater` 服务挂载 `/var/run/docker.sock`（等价于宿主机 root 权限）与数据卷；主网关 `aiwork` 容器不挂 Docker socket，也不调用 git 或 docker CLI。网关与执行器只通过数据卷内的文件通信。所有 `/api/update/*` 接口都要求管理权限，更新说明按纯文本安全渲染；更新状态不含调用凭据、上游令牌或请求正文。
+- **手动升级**：未启用 `updater`、执行器心跳离线，或使用 systemd / 裸机 / Windows 原生 Node 时，更新区不会出现点了没反应的「一键更新」按钮，而是同时给出两种可复制的手动升级命令（未启用 `updater` 与已启用 `updater`）；检查与「下载更新」仍可用（只操作数据卷）：
+
+```bash
+docker compose build --no-cache --pull && docker compose up -d
+```
+
+  已启用 `updater` 的部署手工升级时请带上 profile（`docker compose --profile updater build --no-cache --pull && docker compose --profile updater up -d`，更新区也单独列出并支持复制），让执行器也使用新镜像。systemd 与 Windows 裸机按 [docs/configuration.md 的手动升级路径](docs/configuration.md#手动升级路径)替换源码并重启，控制台只显示当前版本与手动升级说明。完整配置项、环境变量覆盖与排障见 [docs/configuration.md 的软件更新](docs/configuration.md#软件更新) 与 [docs/troubleshooting.md 的软件更新](docs/troubleshooting.md#软件更新)。
+- **发布要求**：`package.json` 的 `version` 是版本唯一来源，每次对外发布都要同步递增版本号并创建同版本的正式 GitHub Release（tag 形如 `v1.3.0`），公开仓与私有仓版本号保持一致；只打 tag 不改版本号会让控制台的更新检查误报。本功能交付版本为 `1.3.0`。
 
 ---
 
@@ -243,7 +267,7 @@ docker compose build --no-cache --pull && docker compose up -d   # 升级
 | 接 Claude Code / CC Switch | [docs/clients/claude-code.md](docs/clients/claude-code.md) |
 | 查接口、参数、会话与缓存语义 | [docs/api-reference.md](docs/api-reference.md) |
 | 配环境变量、运行时设置与两种上游模式 | [docs/configuration.md](docs/configuration.md) |
-| 排障 | [docs/troubleshooting.md](docs/troubleshooting.md) |
+| 排障（含软件更新检查与回退失败） | [docs/troubleshooting.md](docs/troubleshooting.md) |
 | 了解「为什么这么做」 | [docs/adr/INDEX.md](docs/adr/INDEX.md)（决策摘要） |
 | 对齐术语 | [GLOSSARY.md](GLOSSARY.md) |
 
@@ -257,12 +281,16 @@ AiWork2API/
 │   ├── responses-adapter.js # /v1/responses ↔ chat.completions（Codex）
 │   ├── messages-adapter.js  # /v1/messages ↔ chat.completions（Claude Code）
 │   ├── ws-responses.js      # Responses WebSocket 传输
+│   ├── version.js           # 当前版本读取与语义化版本比较
+│   ├── update-service.js    # 更新检查、源码包准备与更新状态（ADR-0027）
+│   ├── update-executor.js   # 可选更新执行器：校验、构建、替换与回滚
+│   ├── update-archive.js    # 源码包校验与安全解包
 │   └── index.html           # 控制台页面
 ├── scripts/                 # quickstart / start-systemd / start-windows / set-port / issue-key / smoke-test
 ├── tests/                   # 三协议兼容性自检 + 账号池离线回归
 ├── docs/                    # 使用文档、ADR、上游条款核查
 ├── systemd/                 # 裸机部署的服务单元
-├── docker-compose.yml       # aiwork 服务 + 可选 caddy
+├── docker-compose.yml       # aiwork 服务 + 可选 updater / caddy
 ├── Dockerfile               # 仅桥接层，不捆绑官方 CLI
 └── .env.example             # 配置模板
 ```

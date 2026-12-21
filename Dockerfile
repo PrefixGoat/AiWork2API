@@ -29,6 +29,9 @@ WORKDIR /app
 # 声明许可证与第三方通知
 COPY LICENSE THIRD-PARTY-NOTICES.md /app/
 
+# 版本注入：容器内 /app/src/version.js 从 /app/package.json 读取当前版本（ADR-0027）
+COPY package.json /app/package.json
+
 # 拷贝桥接层代码及启动脚本
 COPY src/ /app/src/
 COPY scripts/ /app/scripts/

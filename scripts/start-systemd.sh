@@ -146,7 +146,9 @@ fi
 mkdir -p "$PREFIX/src" "$PREFIX/scripts"
 cp -R "$ROOT_DIR/src/." "$PREFIX/src/"
 cp -R "$ROOT_DIR/scripts/." "$PREFIX/scripts/"
-ok "已复制 src/ 与 scripts/"
+# src/version.js 从 ../package.json 读取当前版本；不复制会让控制台回落 v0.0.0 且检查恒报更新
+cp "$ROOT_DIR/package.json" "$PREFIX/package.json"
+ok "已复制 src/、scripts/ 与 package.json"
 
 # ---------- 4. 生成配置 ----------
 
