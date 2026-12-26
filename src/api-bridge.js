@@ -76,7 +76,7 @@ const { createMessagesAdapter } = require('./messages-adapter');
 const thinking = require('./thinking');
 const { attachResponsesWs } = require('./ws-responses');
 const { CredentialsContext, parseCookies, serializeAdminCookie } = require('./credentials');
-const { AccountPool } = require('./account-pool');
+const { AccountPool, modelIdCandidates, modelIdMatchesKnown } = require('./account-pool');
 const { ModelAliasManager } = require('./model-aliases');
 const { SessionRouter } = require('./session-router');
 const { readBody: readBodyShared, isObj, maskSecrets, cleanDebugDumps, getAllowedAccounts, cacheReadTokens, cacheWriteTokens, extractSessionHints, parseUpstreamError, retryAfterHeaders, jsonDepthExceeded, sanitizeUsage } = require('./adapter-common');
@@ -563,17 +563,15 @@ function loadModelInfo() {
   const out = new Map();
   const poolModels = accountPool.getAllAvailableModels();
   for (const m of poolModels) {
-    out.set(m.id, {
-      id: m.id,
-      name: m.name || m.id,
-      context_window: m.context_window || null,
-      max_tokens: m.max_tokens || null,
-      reasoning: !!m.reasoning,
-      input: m.input || ['text'],
-      multiplier: m.multiplier != null ? m.multiplier : 1,
-      costTag: m.costTag || '',
-      ratio: m.ratio || '',
-    });
+    out.set(m.id, modelRowFromDeclaration(m));
+  }
+  if (out.size === 0) {
+    // 没有 ready 账号时，启用账号的声明（含非 ready）仍给出基线模型与倍率，
+    // 与对账/过期失效的声明基线口径一致。
+    for (const m of accountPool.getDeclaredModels()) {
+      if (out.has(m.id)) continue;
+      out.set(m.id, modelRowFromDeclaration(m));
+    }
   }
   if (out.size === 0) {
     try {
@@ -581,12 +579,8 @@ function loadModelInfo() {
         const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
         const defs = cfg?.models?.['aiwork-router']?.models || [];
         for (const d of defs) {
-          out.set(d.id, {
-            id: d.id, name: d.name || d.id,
-            context_window: d.context_window || null, max_tokens: d.max_tokens || null,
-            reasoning: !!d.reasoning, input: d.input || ['text'],
-            multiplier: 1, costTag: '', ratio: '',
-          });
+          if (!d || !d.id) continue;
+          out.set(d.id, modelRowFromDeclaration(d));
         }
       }
     } catch (_) {}
@@ -613,13 +607,32 @@ function refreshModelsIfConfigChanged() {
 
   if (!poolChanged && !stChanged && MODEL_INFO && MODEL_INFO.size > 0) return false;
   const fresh = loadModelInfo();
+  // 目录视图是否仍代表当前上游，只看最近一次成功拉取的时间；失败退避窗口只用于跳过
+  // 重复拉取，不代表目录仍新鲜（否则「TTL 已过 + 拉取失败」会把过期倍率继续当真实倍率）。
+  const catalogFresh = isCatalogFresh();
+  let staleBase = null; // 过期重载按需只计算一次声明基线，避免每行重复扫描账号池
   for (const [id, old] of MODEL_INFO) {
     const f = fresh.get(id);
-    if (f && old.ratioReal) {
+    if (f && old.ratioReal && catalogFresh) {
       f.multiplier = old.multiplier;
       f.ratio = old.ratio;
       f.ratioReal = true;
       if (old.costTag) f.costTag = old.costTag;
+    }
+    if (f && old.catalogSourced && catalogFresh) f.catalogSourced = true;
+    // 目录来源行跨重载保留：已下架目录模型的收敛交给下一次 fetchModelCatalog 的对账
+    // 删除，重载本身不再制造「模型凭空消失/复活」的窗口；目录已过期时保留行但撤回
+    // 「上游真实倍率」声明，等下一次拉取重新判定。
+    if (!f && old.catalogSourced) {
+      if (catalogFresh) {
+        fresh.set(id, old);
+      } else {
+        if (!staleBase) staleBase = declaredBaseMap();
+        const stripped = { ...old };
+        delete stripped.ratioReal;
+        applyDeclaredBase(stripped, declaredBaseFor(id, staleBase));
+        fresh.set(id, stripped);
+      }
     }
   }
   const before = MODEL_INFO.size;
@@ -670,7 +683,21 @@ function routerKeySearchHint() {
   return `${STATE_DIR}/.env 与 ${path.join(DATA_DIR, 'accounts', '*', '.env')}`;
 }
 
-let REAL = { ok: false, usage: null, limit: null, unlimited: true, period: null, fetchedAt: 0, error: null };
+let REAL = {
+  ok: false,
+  modelsOk: false,
+  modelsError: null,
+  billingOk: false,
+  billingError: null,
+  usage: null,
+  limit: null,
+  unlimited: true,
+  period: null,
+  fetchedAt: 0,
+  error: null,
+};
+// refreshReal 失败后的短退避窗口（避免账单/目录故障时每个请求都打上游）；成功即清零
+let REAL_RETRY_BEFORE = 0;
 
 // Router 返回的成本标签是英文，转成中文便于展示
 const TAG_ZH = {
@@ -698,7 +725,16 @@ function tagByMult(mult) {
 // 上游刷新共用骨架：TTL 缓存 + 在途去重。
 // 两处各写一份时，「什么时候算新鲜」「在途 Promise 何时清空」很容易改出偏差
 // （历史上就出现过 Promise 永久滞留，导致登录后仍只拿到启动时旧错误），所以只保留这一份。
-const REFRESH_TTL_MS = 60000;
+// MODEL_CATALOG_TTL_MS 可覆盖默认 60s（主要供测试加速「缓存过期」窗口）。
+const REFRESH_TTL_MS = (() => {
+  const v = Number(process.env.MODEL_CATALOG_TTL_MS);
+  return Number.isFinite(v) && v > 0 ? v : 60000;
+})();
+
+/** 目录视图是否新鲜：只由最近一次成功拉取时间决定（失败退避窗口不算新鲜）。 */
+function isCatalogFresh() {
+  return !!MODEL_CATALOG_AT && Date.now() - MODEL_CATALOG_AT < REFRESH_TTL_MS;
+}
 
 function createRefresher({ isFresh, load, current }) {
   let inFlight = null;
@@ -734,102 +770,315 @@ let MODEL_CATALOG_AT = 0;
 let MODEL_CATALOG_RETRY_BEFORE = 0;
 const MODEL_CATALOG_FAILURE_TTL_MS = 30000;
 
-/** 拉一次 /v1/models 并写回 MODEL_INFO；返回错误描述，成功返回 null。 */
-async function fetchModelCatalog(H) {
-  const mres = await fetch(`${ROUTER_BASE}/v1/models`, { headers: H, signal: AbortSignal.timeout(12000) });
-  if (!mres.ok) {
-    // 不能静默当成功：凭据无效时 /v1/models 返回 401，旧实现仍报 real.ok=true，
-    // 页面于是把本地 config.json 的占位倍率当成真实倍率展示。
-    return `Router /v1/models 返回 HTTP ${mres.status}（router key 可能无效）`;
+// 目录写入序号：refreshReal 与 refreshModelCatalog 各有在途去重，可能并发拉目录。
+// 只允许不早于「已落地结果」的响应改写模型表，避免旧响应把新响应刚并入的模型删掉。
+let CATALOG_FETCH_SEQ = 0;
+let CATALOG_APPLIED_SEQ = 0;
+
+/** 丢弃未消费的响应体，避免提前返回时占住连接。 */
+function discardResponseBody(res) {
+  try { if (res && res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => {}); } catch (_) {}
+}
+
+// 声明基线（行重置/对账/过期失效共用）：优先 ready 账号的声明（与 loadModelInfo 同源），
+// 其次任意启用账号的声明（含非 ready）；容忍 provider/ 前缀。
+function declaredBaseMap() {
+  const map = new Map();
+  for (const m of accountPool.getDeclaredModels()) map.set(m.id, m);
+  for (const m of accountPool.getAllAvailableModels()) map.set(m.id, m);
+  return map;
+}
+function declaredBaseFor(id, map) {
+  for (const candidate of modelIdCandidates(id)) {
+    if (map.has(candidate)) return map.get(candidate);
   }
-  const mj = await mres.json();
-  for (const d of (mj.data || [])) {
-    const id = d.id; if (!id) continue;
-    const b = MODEL_INFO.get(id) || { id, name: d.name || id, input: ['text'] };
-    if (d.ratio != null && String(d.ratio) !== '') {
-      const x = parseFloat(String(d.ratio).replace(/x/i, ''));
-      if (isFinite(x)) b.multiplier = x;
-      b.ratio = String(d.ratio);
+  // 反向前缀情形：查询是裸 ID、声明带 provider/ 前缀时同样命中声明基线
+  if (typeof id === 'string' && id && !id.includes('/')) {
+    for (const key of map.keys()) {
+      if (key.endsWith(`/${id}`)) return map.get(key);
     }
-    const rawTags = String(d.tags || '');
-    if (/free/i.test(rawTags) && (d.ratio == null || String(d.ratio) === '')) {
-      b.multiplier = 0;          // 标了 Free 但没有 ratio 的，按 0 倍率处理
-      b.ratio = '0x';
-    }
-    const t = zhTag(d.tags);
-    if (t) b.costTag = t;
-    else if (b.ratio) b.costTag = tagByMult(b.multiplier); // 无标签但有倍率时才推导
-    b.ratioReal = true;
-    MODEL_INFO.set(id, b);
   }
-  MODEL_CATALOG_AT = Date.now();
   return null;
+}
+/** 解析倍率字符串（如 '0.5x' / '0x' / '2' / '0.5x/1k'）；无法解析返回 null。声明与上游目录共用此口径。 */
+function parseRatioMultiplier(raw) {
+  if (raw == null) return null;
+  const text = String(raw).trim();
+  if (!text) return null;
+  const v = parseFloat(text.replace(/x/i, ''));
+  return Number.isFinite(v) ? v : null;
+}
+
+function applyDeclaredBase(row, base) {
+  if (!base) {
+    row.ratio = '';
+    row.costTag = '';
+    row.multiplier = 1;
+    return;
+  }
+  row.ratio = base.ratio == null ? '' : String(base.ratio);
+  const parsed = row.ratio ? parseRatioMultiplier(row.ratio) : null;
+  // multiplier 只接受有限数字或非空数字字符串；''/false/[] 等畸形值视为缺失，回退 ratio 解析
+  let baseMult = null;
+  if (typeof base.multiplier === 'number' && Number.isFinite(base.multiplier)) {
+    baseMult = base.multiplier;
+  } else if (typeof base.multiplier === 'string' && base.multiplier.trim() !== '') {
+    const n = Number(base.multiplier);
+    if (Number.isFinite(n)) baseMult = n;
+  }
+  row.multiplier = baseMult != null ? baseMult : (parsed != null ? parsed : 1);
+  const baseTag = typeof base.costTag === 'string' ? base.costTag : '';
+  if (baseTag) row.costTag = baseTag;
+  else if (parsed != null) row.costTag = tagByMult(row.multiplier);
+  else row.costTag = '';
+}
+
+/** 由账号声明构造标准模型行（首次加载/热重载/对账/失效共用同一归一化）。 */
+function modelRowFromDeclaration(m) {
+  const row = {
+    id: m.id,
+    name: m.name || m.id,
+    context_window: m.context_window || null,
+    max_tokens: m.max_tokens || null,
+    reasoning: !!m.reasoning,
+    input: m.input || ['text'],
+    multiplier: 1,
+    costTag: '',
+    ratio: '',
+  };
+  applyDeclaredBase(row, m);
+  return row;
+}
+
+/**
+ * 拉一次 /v1/models 并写回 MODEL_INFO。
+ * 成功（或已有更新结果落地、本响应被丢弃）返回 null；失败返回 `{ error, seq }`，
+ * 调用方据 seq 判断这次失败是否已被更新的成功请求取代。
+ */
+async function fetchModelCatalog(H) {
+  const seq = ++CATALOG_FETCH_SEQ;
+  const fail = (error) => ({ error, seq });
+  try {
+    const mres = await fetch(`${ROUTER_BASE}/v1/models`, { headers: H, signal: AbortSignal.timeout(12000) });
+    if (seq < CATALOG_APPLIED_SEQ) { discardResponseBody(mres); return null; } // 已有更新的目录结果落地，丢弃过期响应
+    if (!mres.ok) {
+      discardResponseBody(mres);
+      // 不能静默当成功：凭据无效时 /v1/models 返回 401，旧实现仍报 real.ok=true，
+      // 页面于是把本地 config.json 的占位倍率当成真实倍率展示。
+      return fail(`Router /v1/models 返回 HTTP ${mres.status}（router key 可能无效）`);
+    }
+    const mj = await mres.json();
+    if (seq < CATALOG_APPLIED_SEQ) return null; // 解析期间更新的结果已落地
+    if (!mj || !Array.isArray(mj.data)) {
+      // 响应缺清单时绝不能按空目录对账：那会把目录来源的候选全部删光。
+      return fail('Router /v1/models 响应缺少模型清单（data 不是数组）');
+    }
+    if (mj.data.length === 0) {
+      // 空清单同样按异常处理：不能把一次异常响应当成「上游全部下架」去对账。
+      return fail('Router /v1/models 响应模型清单为空');
+    }
+    const rows = mj.data.filter((d) => d && typeof d.id === 'string' && d.id);
+    if (rows.length === 0) {
+      // 非空但没有任何合法条目（如 [{}] / 缺 id）：同样按异常处理，不进入对账。
+      return fail('Router /v1/models 响应没有有效模型条目');
+    }
+    CATALOG_APPLIED_SEQ = seq;
+    const seen = new Set();
+    const declaredBase = declaredBaseMap();
+    for (const d of rows) {
+      const id = d.id;
+      seen.add(id);
+      const b = MODEL_INFO.get(id) || { id, name: d.name || id, input: ['text'] };
+      let ratioFromUpstream = false;
+      if (d.ratio != null && String(d.ratio) !== '') {
+        const x = parseRatioMultiplier(d.ratio);
+        if (x != null) {
+          b.multiplier = x;
+          b.ratio = String(d.ratio);
+          ratioFromUpstream = true;
+        }
+      }
+      const rawTags = String(d.tags || '');
+      if (/free/i.test(rawTags) && (d.ratio == null || String(d.ratio) === '')) {
+        b.multiplier = 0;          // 标了 Free 但没有 ratio 的，按 0 倍率处理
+        b.ratio = '0x';
+        ratioFromUpstream = true;
+      }
+      // ADR-0015：只有确实从上游拿到倍率（或 Free 标签）才算真实来源；本次没给倍率时
+      // 要撤掉之前标过的 ratioReal 与旧倍率，回到声明基线（不是硬编码 1，避免丢 config 倍率）。
+      if (ratioFromUpstream) {
+        b.ratioReal = true;
+      } else {
+        delete b.ratioReal;
+        applyDeclaredBase(b, declaredBaseFor(id, declaredBase));
+      }
+      const t = zhTag(d.tags);
+      if (t) b.costTag = t;
+      // 仅在上游给了倍率且无上游标签时按倍率推导；未给倍率时 applyDeclaredBase 已给出基线标签
+      else if (ratioFromUpstream) b.costTag = tagByMult(b.multiplier);
+      // 上游目录来源标记：与 ratioReal 分开——重载保留与下架对账认这个标记。
+      b.catalogSourced = true;
+      MODEL_INFO.set(id, b);
+    }
+    // 对账：上游目录不再返回的目录来源行——账号仍声明（与 supportsModel 同口径，容忍
+    // provider/ 前缀）的退回声明基线（撤掉目录带来的倍率/标签，不再带目录标记）；
+    // 未声明的直接移除，避免已下架模型常驻候选与列表。
+    for (const [id, row] of [...MODEL_INFO]) {
+      if (!row || !row.catalogSourced || seen.has(id)) continue;
+      const base = declaredBaseFor(id, declaredBase);
+      if (!base) { MODEL_INFO.delete(id); continue; }
+      delete row.ratioReal;
+      applyDeclaredBase(row, base);
+      row.catalogSourced = false;
+    }
+    MODEL_CATALOG_RETRY_BEFORE = 0;
+    MODEL_CATALOG_AT = Date.now();
+    return null;
+  } catch (e) {
+    // 旧在途请求失败（超时/断连）不污染已落地新结果的退避或倍率
+    if (seq < CATALOG_APPLIED_SEQ) return null;
+    return fail((e && e.message) || String(e || 'network error'));
+  }
+}
+
+/**
+ * 目录数据已过期且暂时拿不到上游更新时，撤回目录带来的「真实倍率」声明与倍率/标签，
+ * 回到账号声明基线；目录行本身保留，由下一次成功拉取的对账统一收敛。
+ * 读路径（dashboard / models）在刷新后也应调用：既覆盖拉取失败，也覆盖仍在失败退避
+ * 窗口内、刷新器直接命中缓存而不发起拉取的情形。
+ */
+function invalidateStaleCatalogRates() {
+  if (isCatalogFresh()) return;
+  const baseById = declaredBaseMap();
+  for (const [id, row] of MODEL_INFO) {
+    if (!row) continue;
+    if (row.ratioReal) delete row.ratioReal;
+    applyDeclaredBase(row, declaredBaseFor(id, baseById));
+  }
 }
 
 /** 仪表盘用：只保证模型目录新鲜，绝不发账单请求。 */
 const refreshModelCatalog = createRefresher({
-  isFresh: () => (!!MODEL_CATALOG_AT && Date.now() - MODEL_CATALOG_AT < REFRESH_TTL_MS)
-    || Date.now() < MODEL_CATALOG_RETRY_BEFORE,
+  // 刷新器额外把失败退避窗口（RETRY_BEFORE）算作「无需重拉」，避免上游故障时每次请求都打上游；
+  // 数据是否新鲜仍只由 isCatalogFresh() 判定。
+  isFresh: () => isCatalogFresh() || Date.now() < MODEL_CATALOG_RETRY_BEFORE,
   load: async () => {
     const key = readRouterKey();
     if (!key) {
       MODEL_CATALOG_RETRY_BEFORE = Date.now() + MODEL_CATALOG_FAILURE_TTL_MS;
+      invalidateStaleCatalogRates();
       return;
     }
-    try {
-      const err = await fetchModelCatalog({ Authorization: 'Bearer ' + key });
-      if (err) {
-        MODEL_CATALOG_RETRY_BEFORE = Date.now() + MODEL_CATALOG_FAILURE_TTL_MS;
-        log('model catalog fetch failed: %s', err);
-      }
-    } catch (e) {
+    // fetchModelCatalog 内部已按序号丢弃过期结果（旧失败返回 null），这里只需处理失败结果
+    const res = await fetchModelCatalog({ Authorization: 'Bearer ' + key });
+    if (res && res.error) {
       MODEL_CATALOG_RETRY_BEFORE = Date.now() + MODEL_CATALOG_FAILURE_TTL_MS;
-      log('model catalog fetch failed: %s', e.message);
+      invalidateStaleCatalogRates();
+      log('model catalog fetch failed: %s', res.error);
     }
   },
 });
 
 const refreshReal = createRefresher({
-  isFresh: () => REAL.ok && Date.now() - REAL.fetchedAt < REFRESH_TTL_MS,
+  isFresh: () => {
+    if (REAL.ok && Date.now() - REAL.fetchedAt < REFRESH_TTL_MS) return true;
+    // 目录已被其他刷新器成功更新（MODEL_CATALOG_AT 晚于本次失败记录）时允许立即重试恢复，
+    // 不被失败退避卡住
+    if (REAL.modelsError && MODEL_CATALOG_AT > REAL.fetchedAt) return false;
+    return Date.now() < REAL_RETRY_BEFORE;
+  },
   current: () => REAL,
   load: async () => {
+    let catRes = null;
     try {
       const key = readRouterKey();
       if (!key) {
-        REAL = { ...REAL, ok: false, error: `未找到 router key（已检查 ${routerKeySearchHint()}）`, fetchedAt: Date.now() };
+        const msg = `未找到 router key（已检查 ${routerKeySearchHint()}）`;
+        REAL = {
+          ...REAL, ok: false, modelsOk: false, modelsError: msg, billingOk: false, billingError: msg,
+          error: msg, fetchedAt: Date.now(),
+        };
+        REAL_RETRY_BEFORE = 0;
+        invalidateStaleCatalogRates();
         return REAL;
       }
       const H = { Authorization: 'Bearer ' + key };
       const today = new Date().toISOString().slice(0, 10);
       const first = today.slice(0, 8) + '01';
+      // 账单请求统一封装：端点标注 + HTTP 失败/非 JSON/网络异常都转为错误文案，不丢端点信息
+      const fetchBilling = async (name, url) => {
+        try {
+          const res = await fetch(url, { headers: H, signal: AbortSignal.timeout(12000) });
+          if (!res.ok) {
+            discardResponseBody(res);
+            return { error: `账单接口 ${name} 返回 HTTP ${res.status}` };
+          }
+          try {
+            return { data: await res.json() };
+          } catch (_) {
+            return { error: `账单接口 ${name} 响应不是合法 JSON` };
+          }
+        } catch (e) {
+          return { error: `账单接口 ${name} 请求失败：${(e && e.message) || 'error'}` };
+        }
+      };
       // 1) 真实倍率（ratio 为权威值）+ 成本标签
-      const modelsError = await fetchModelCatalog(H);
-      if (modelsError) log('real models fetch failed: %s', modelsError);
+      catRes = await fetchModelCatalog(H);
+      const modelsError = (catRes && catRes.error) || null;
       // 2) 真实用量（本月）+ 3) 额度
-      const [ures, sres] = await Promise.all([
-        fetch(`${ROUTER_BASE}/v1/dashboard/billing/usage?start_date=${first}&end_date=${today}`,
-          { headers: H, signal: AbortSignal.timeout(12000) }),
-        fetch(`${ROUTER_BASE}/v1/dashboard/billing/subscription`,
-          { headers: H, signal: AbortSignal.timeout(12000) }),
+      const [uRes, sRes] = await Promise.all([
+        fetchBilling('usage', `${ROUTER_BASE}/v1/dashboard/billing/usage?start_date=${first}&end_date=${today}`),
+        fetchBilling('subscription', `${ROUTER_BASE}/v1/dashboard/billing/subscription`),
       ]);
-      const uj = ures.ok ? await ures.json() : {};
-      const sj = sres.ok ? await sres.json() : {};
+      const uj = uRes.data || {};
+      const sj = sRes.data || {};
       const limit = (typeof sj.hard_limit_usd === 'number') ? sj.hard_limit_usd : null;
+      // 等待账单返回期间，更新的目录请求可能已成功落地：这次旧目录失败不得覆盖新鲜结果
+      const catalogSuperseded = !!(catRes && catRes.seq < CATALOG_APPLIED_SEQ);
+      const effectiveModelsError = modelsError && !catalogSuperseded ? modelsError : null;
+      const billingError = uRes.error || sRes.error || null;
+      const refreshError = [effectiveModelsError, billingError].filter(Boolean).join('；') || null;
+      if (effectiveModelsError) log('real models fetch failed: %s', effectiveModelsError);
+      if (billingError) log('real billing fetch failed: %s', billingError);
       REAL = {
-        ok: !modelsError,
+        ok: !refreshError,
+        modelsOk: !effectiveModelsError,
+        modelsError: effectiveModelsError,
+        billingOk: !billingError,
+        billingError,
         usage: (typeof uj.total_usage === 'number') ? uj.total_usage : null,
         limit,
         unlimited: (limit == null || limit >= 1e6),
         period: today.slice(0, 7),
         range: { from: first, to: today },
         fetchedAt: Date.now(),
-        error: modelsError,
+        error: refreshError,
       };
-      log('real data refreshed: usage=%s limit=%s unlimited=%s models=%d',
+      // 任一维度失败都进入短退避，避免每个 /api/models、/api/usage、/api/balance 请求
+      // 都重刷上游；成功即清零（目录被别的刷新器成功更新时可立即重试，见 isFresh）
+      REAL_RETRY_BEFORE = refreshError ? Date.now() + MODEL_CATALOG_FAILURE_TTL_MS : 0;
+      if (effectiveModelsError) invalidateStaleCatalogRates();
+      if (refreshError) log('real data refresh failed: %s', refreshError);
+      else log('real data refreshed: usage=%s limit=%s unlimited=%s models=%d',
         REAL.usage, REAL.limit, REAL.unlimited, MODEL_INFO.size);
     } catch (e) {
-      REAL = { ...REAL, ok: false, error: e.message, fetchedAt: Date.now() };
-      log('real data refresh failed: %s', e.message);
+      // 兜底异常（fetchBilling 已自行兜住账单异常；这里防程序性错误）：如实记录失败
+      const catalogSuperseded = !!(catRes && catRes.seq < CATALOG_APPLIED_SEQ);
+      const modelsErr = catRes && catRes.error && !catalogSuperseded ? catRes.error : null;
+      const msg = (e && e.message) || 'error';
+      REAL = {
+        ...REAL,
+        ok: false,
+        modelsOk: !modelsErr,
+        modelsError: modelsErr,
+        billingOk: false,
+        billingError: msg,
+        error: msg,
+        fetchedAt: Date.now(),
+      };
+      REAL_RETRY_BEFORE = Date.now() + MODEL_CATALOG_FAILURE_TTL_MS;
+      if (modelsErr) invalidateStaleCatalogRates();
+      log('real data refresh failed: %s', msg);
     }
     return REAL;
   },
@@ -852,7 +1101,7 @@ let STATE = {
   byKey: {},                // 只按凭据 ID 累计，展示名不能作为统计归属
   byAccount: {},            // account_id -> {tokens, requests, spent}
   sessions: {},             // scopedId -> {requests, tokens, label, ...}
-  fallbackModel: '',        // 前端设置的回落模型（空 = 用 env / 自动挑）
+  fallbackModel: '',        // 前端设置的首选模型（空 = 用 env / 自动挑）
 };
 try {
   if (fs.existsSync(STATE_PATH)) {
@@ -988,29 +1237,86 @@ function persistState(immediate = false) {
 }
 
 // ---------------------------------------------------------------------------
-// 回落模型
+// 首选模型
 //   有些客户端会带自己的模型名：Codex 恢复历史会话时发的是会话记录的 gpt-6.1-sol，
 //   Claude Code 固定发 claude-*。按 ADR-0003 的显式匹配规则，这类名字不在模型表里就返回
 //   404，不静默回落；客户端应改用真实模型 ID，或在 model_aliases 里配别名。
-//   这里的回落值只供 /api/fallback 与仪表盘展示，不参与请求解析。
-//   优先级：前端设置 > 环境变量 > deepseek-flash > 模型表第一个
+//   这里的首选值只供 /api/fallback、/status 与接入配置默认选择，不参与请求解析。
+//   优先级：前端设置 > 环境变量（FALLBACK_MODEL > ANTHROPIC_FALLBACK_MODEL）> 自动选择
 // ---------------------------------------------------------------------------
-function resolveFallbackModel() {
+function fallbackEnvModel() {
+  const primary = String(process.env.FALLBACK_MODEL || '').trim();
+  if (primary) return { model: primary, source: 'env:FALLBACK_MODEL' };
+  const secondary = String(process.env.ANTHROPIC_FALLBACK_MODEL || '').trim();
+  if (secondary) return { model: secondary, source: 'env:ANTHROPIC_FALLBACK_MODEL' };
+  return null;
+}
+
+/**
+ * 首选模型候选与支持判定唯一快照：候选 = 模型表 ∪ 账号声明；
+ * supported/unsupported 按启用账号声明的模型划分（容忍 provider/ 前缀）；
+ * 有启用账号但无任何声明时全部候选不支持，完全没有启用账号时不判定。
+ */
+function buildFallbackCandidates() {
+  refreshModelsIfConfigChanged();
+  const hasEnabledAccounts = accountPool.hasEnabledAccounts();
+  const declaredIds = new Set(accountPool.getDeclaredModels().map((m) => m.id));
+  // 双向容忍 provider/ 前缀：既把声明裸 ID 与候选带前缀 ID 对上，也把声明带前缀 ID 与候选裸 ID 对上
+  const matchSet = new Set(declaredIds);
+  for (const id of declaredIds) {
+    if (id.includes('/')) {
+      const bare = id.split('/').pop();
+      if (bare) matchSet.add(bare);
+    }
+  }
+  const options = [...MODEL_INFO.keys()];
+  const seen = new Set(options);
+  for (const id of declaredIds) {
+    if (!seen.has(id)) { options.push(id); seen.add(id); }
+  }
+  const supported = hasEnabledAccounts
+    ? options.filter((id) => modelIdMatchesKnown(id, matchSet))
+    : options.slice();
+  const supportedSet = new Set(supported);
+  const unsupported = hasEnabledAccounts ? options.filter((id) => !supportedSet.has(id)) : [];
+  return { hasEnabledAccounts, matchSet, options, supported, unsupported };
+}
+
+function resolveFallbackModel(candidates) {
   const picked = String(STATE.fallbackModel || '').trim();
   if (picked) return picked;
-  const env = (process.env.FALLBACK_MODEL || process.env.ANTHROPIC_FALLBACK_MODEL || '').trim();
-  if (env) return env;
-  refreshModelsIfConfigChanged();
-  if (MODEL_INFO.has('deepseek-flash')) return 'deepseek-flash';
-  const first = [...MODEL_INFO.keys()][0];
-  return first || 'deepseek-flash';
+  const env = fallbackEnvModel();
+  if (env) return env.model;
+  const view = candidates || buildFallbackCandidates();
+  const ids = view.options;
+  if (!ids.length) return 'deepseek-flash';
+  // 自动选择优先账号池声明支持的模型：模型表可能含仅由上游目录并入、账号未开通的模型，
+  // 默认指向它会让设置页一打开就显示「当前值不支持」。不判定时沿用原优先级。
+  if (view.hasEnabledAccounts && view.supported.length) {
+    return view.supported.includes('deepseek-flash') ? 'deepseek-flash' : view.supported[0];
+  }
+  return ids.includes('deepseek-flash') ? 'deepseek-flash' : ids[0];
+}
+
+/** /api/fallback 完整响应（GET/POST 与前端回显共用），与自动选择基于同一候选快照。 */
+function buildFallbackView() {
+  const view = buildFallbackCandidates();
+  const current = resolveFallbackModel(view);
+  return {
+    current,
+    currentSupported: view.hasEnabledAccounts ? modelIdMatchesKnown(current, view.matchSet) : null,
+    source: fallbackSource(),
+    options: view.options,
+    supported: view.supported,
+    unsupported: view.unsupported,
+  };
 }
 
 // 告诉前端这个值是哪来的，避免"我改了但看起来没生效"的困惑
 function fallbackSource() {
   if (String(STATE.fallbackModel || '').trim()) return 'ui';
-  if ((process.env.FALLBACK_MODEL || '').trim()) return 'env:FALLBACK_MODEL';
-  if ((process.env.ANTHROPIC_FALLBACK_MODEL || '').trim()) return 'env:ANTHROPIC_FALLBACK_MODEL';
+  const env = fallbackEnvModel();
+  if (env) return env.source;
   return 'auto';
 }
 
@@ -1291,6 +1597,10 @@ function usageSnapshot(real) {  const r = real || REAL;
     byAccount: STATE.byAccount || {},
     real: {
       ok: !!r.ok,
+      models_ok: r.modelsOk !== false,
+      models_error: r.modelsError || null,
+      billing_ok: r.billingOk !== false,
+      billing_error: r.billingError || null,
       usage: r.usage,
       limit: r.limit,
       unlimited: !!r.unlimited,
@@ -3093,6 +3403,7 @@ async function handleApiModels(req, res, force) {
   accountPool.reloadIfChanged();
   refreshModelsIfConfigChanged();
   await refreshReal(force);
+  invalidateStaleCatalogRates();
   const poolModels = accountPool.getAllAvailableModels(getAllowedAccounts(req));
   const data = poolModels.map((m) => {
     const mi = MODEL_INFO.get(m.id);
@@ -3107,7 +3418,11 @@ async function handleApiModels(req, res, force) {
     };
   });
   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify({ object: 'list', data, real: { ok: !!REAL.ok, error: REAL.error || null } }));
+  // /api/models 的 real 只反映「目录/倍率」刷新结果：账单接口失败不应让模型页误报「真实倍率读取失败」
+  res.end(JSON.stringify({
+    object: 'list', data,
+    real: { ok: REAL.modelsOk === true, error: REAL.modelsError || null },
+  }));
 }
 
 function readJsonBody(req, limit = 65536) {
@@ -3639,6 +3954,7 @@ async function handleApiDashboard(req, res, force) {
   }
 
   await refreshModelCatalog(force);
+  invalidateStaleCatalogRates();
   accountPool.reloadIfChanged();
   const accounts = accountPool.listAccounts();
 
@@ -3965,8 +4281,9 @@ function handleLocalStatsReset(req, res) {
   res.end(JSON.stringify({ ok: true, usage }));
 }
 
-// GET  /api/fallback -> 当前回落模型、它的来源、可选模型列表
-// POST /api/fallback { model } -> 设置回落模型；model 传空 = 清掉前端覆盖，回到 env / 自动挑
+// GET  /api/fallback -> 当前首选模型、来源与候选（options 全集；supported / unsupported 按账号池声明划分）
+// POST /api/fallback { model } -> 设置首选模型；model 传空 = 清掉前端覆盖，回到 env / 自动挑；
+//                                未知模型与账号池不支持的模型返回 400
 // ADR-0013：运行时配置读写。鉴权由 isAdminOnlyRoute 统一前置。
 //
 // 容器里跑的时候，宿主机端口归 compose 的端口映射管，进程既看不到也改不了，
@@ -4205,42 +4522,85 @@ async function handleApiUpdate(req, res, url) {
   return sendUpdateJson(res, 404, { ok: false, error: { message: 'not found', code: 'not_found' } });
 }
 
-function handleApiFallback(req, res) {
+// 首选模型读取时等待上游目录合并的上限：慢/不可达时不要拖住设置页，
+// 后台刷新仍会完成（TTL 与失败退避由 refreshModelCatalog 自己管）。
+const FALLBACK_CATALOG_WAIT_MS = 1200;
+
+async function handleApiFallback(req, res) {
   const adminAuth = credentialsContext.authenticateAdmin(req);
   if (!adminAuth.ok) {
     res.writeHead(adminAuth.status || 401, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: { message: adminAuth.error, code: adminAuth.code } }));
   }
-  const reply = () => {
-    refreshModelsIfConfigChanged();
-    return {
-      current: resolveFallbackModel(),
-      source: fallbackSource(),
-      options: [...MODEL_INFO.keys()],
-    };
+  const reply = () => buildFallbackView();
+  const sendJson = (status, payload) => {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(payload));
   };
+  // 候选来自模型表；上游目录（含账号未开通的新模型）由 fetchModelCatalog 合并进来，
+  // 冷启动或热重载后这份合并可能还没发生，先确保目录新鲜再出候选。
+  const ensureCatalog = () => new Promise((resolve) => {
+    const timer = setTimeout(done, FALLBACK_CATALOG_WAIT_MS);
+    if (timer.unref) timer.unref();
+    function done() { clearTimeout(timer); resolve(); }
+    Promise.resolve(refreshModelCatalog()).then(done, done);
+  });
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    return sendJson(405, { error: { message: '仅支持 GET / POST', code: 'method_not_allowed' } });
+  }
   if (req.method === 'GET') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(reply()));
-    return;
+    await ensureCatalog();
+    let payload;
+    try { payload = reply(); } catch (err) {
+      log('fallback reply failed: %s', (err && err.message) || err);
+      return sendJson(500, { error: { message: '读取首选模型失败', code: 'internal_error' } });
+    }
+    return sendJson(200, payload);
   }
   let body = '';
   req.on('data', (c) => { body += c; if (body.length > 4096) req.destroy(); });
-  req.on('end', () => {
-    let p;
-    try { p = JSON.parse(body || '{}'); } catch { res.writeHead(400); res.end('bad json'); return; }
-    const m = String(p.model == null ? '' : p.model).trim();
-    const avail = reply().options;
-    if (m && !avail.includes(m)) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: `未知模型 "${m}"`, options: avail }));
-      return;
+  req.on('end', async () => {
+    try {
+      // 空体/缺失 model 都不得静默清空首选模型：清空唯一形态是显式传 {"model":""}。
+      const text = String(body || '').trim();
+      if (!text) {
+        return sendJson(400, { error: { message: '请求体不能为空，需为 JSON 对象（清空请传 {"model":""}）', code: 'invalid_body' } });
+      }
+      let p;
+      try { p = JSON.parse(text); } catch {
+        return sendJson(400, { error: { message: '请求体不是合法 JSON', code: 'invalid_body' } });
+      }
+      // 与设置/更新接口的 invalid_body 语义对齐（都指请求体不可解析）；结构不符用独立码。
+      if (!p || typeof p !== 'object' || Array.isArray(p)) {
+        return sendJson(400, { error: { message: '请求体必须是 JSON 对象', code: 'invalid_shape' } });
+      }
+      if (!Object.prototype.hasOwnProperty.call(p, 'model') || typeof p.model !== 'string') {
+        return sendJson(400, { error: { message: '请求体必须包含字符串 model 字段（清空请传 {"model":""}）', code: 'invalid_shape' } });
+      }
+      // 纯空白不是「清空」：清空唯一形态是显式 {"model":""}，避免误把空白当清空修改配置。
+      if (p.model !== '' && p.model.trim() === '') {
+        return sendJson(400, { error: { message: 'model 不能为纯空白（清空请传 {"model":""}）', code: 'invalid_shape' } });
+      }
+      const m = p.model.trim();
+      await ensureCatalog();
+      const r = reply();
+      if (m && !r.options.includes(m)) {
+        return sendJson(400, { error: { message: `未知模型 "${m}"`, code: 'unknown_model' }, options: r.options, supported: r.supported, unsupported: r.unsupported });
+      }
+      if (m && r.unsupported.includes(m)) {
+        return sendJson(400, { error: { message: `模型 "${m}" 当前账号池不支持`, code: 'model_unsupported' }, options: r.options, supported: r.supported, unsupported: r.unsupported });
+      }
+      STATE.fallbackModel = m;
+      persistState();
+      log('首选模型已设为 %j（来源: %s）', m || '(清空)', fallbackSource());
+      // 写入后重新求值：响应里的 current/source 必须是保存后的值，前端直接拿来回显。
+      return sendJson(200, reply());
+    } catch (err) {
+      log('fallback handler failed: %s', (err && err.message) || err);
+      try {
+        if (!res.headersSent) sendJson(500, { error: { message: '保存首选模型失败', code: 'internal_error' } });
+      } catch (_) {}
     }
-    STATE.fallbackModel = m;
-    persistState();
-    log('回落模型已设为 %j（来源: %s）', m || '(清空)', fallbackSource());
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(reply()));
   });
 }
 
@@ -4314,12 +4674,20 @@ function handleStatus(req, res) {
         'openai.responses': '/v1/responses',
         'anthropic.messages': '/v1/messages',
       },
-      // 客户端自带的模型名网关认不出时，回落到哪个模型（可在网页界面里改）
-      // 注意：这个值只用于展示与 /api/fallback，不参与请求解析——未知模型仍然 404
+      // 接入配置默认选用的首选模型（可在网页界面里改）
+      // 注意：这个值只用于展示与 /api/fallback、/status 及接入配置生成，不参与请求解析——未知模型仍然 404
       fallback_model: resolveFallbackModel(),
       fallback_source: fallbackSource(),
     },
-    real_data: { ok: !!REAL.ok, error: REAL.error || null, fetchedAt: REAL.fetchedAt || 0 },
+    real_data: {
+      ok: !!REAL.ok,
+      error: REAL.error || null,
+      models_ok: REAL.modelsOk === true,
+      models_error: REAL.modelsError || null,
+      billing_ok: REAL.billingOk === true,
+      billing_error: REAL.billingError || null,
+      fetchedAt: REAL.fetchedAt || 0,
+    },
     requests: STATE.requests,
   }));
 }

@@ -36,6 +36,9 @@
 | `AIWORK_BILLING_BASE_URL` | 空（= 官方地址） | 只影响控制台「额度看板」的上游额度查询，不影响模型目录、设备授权与 Router Key 交换 |
 | `UPSTREAM_ACCOUNTS` | 空 | 多账号只读挂载，格式 `id:路径:ro`；留空读 `AGENTIX_STATE_DIR` |
 | `MODEL_ALIASES` | 空 | 逗号分隔的 别名=实际模型 列表，合法本地表优先，包括显式空表。见[管理模型别名](api-reference.md#管理模型别名) |
+| `MODEL_CATALOG_TTL_MS` | `60000` | 上游模型目录与账单数据的缓存有效期（毫秒）；默认 60 秒，主要供测试加速「缓存过期」窗口，一般无需设置 |
+| `FALLBACK_MODEL` | 空 | 接入配置首选模型的环境变量兜底（优先于 `ANTHROPIC_FALLBACK_MODEL`）；只影响 `/api/fallback`、`/status` 与接入配置默认选择，不参与请求解析；留空=自动 |
+| `ANTHROPIC_FALLBACK_MODEL` | 空 | 接入配置首选模型的次选环境变量兜底（`FALLBACK_MODEL` 未设时生效），用途同上 |
 | `PROMPT_CACHE_KEY_INJECT` | `1` | 直连模式注入账号隔离的前缀缓存键，设为 `0` 可关闭。见[前缀缓存](api-reference.md#前缀缓存) |
 | `MAX_RESPONSE_HISTORY` | `500` | Compose 的内存历史条数上限，映射到 Node 环境变量 `HISTORY_MAX_ENTRIES` |
 | `RESPONSE_HISTORY_TTL_SECONDS` | `3600` | Compose 的历史有效期（秒），映射到 Node 环境变量 `HISTORY_TTL_SEC` |

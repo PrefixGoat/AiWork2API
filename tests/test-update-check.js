@@ -158,6 +158,7 @@ function baseEnv(extra = {}) {
   const { GATEWAY_VERSION: _hostGv, CONTAINER_NAME: _hostCn, ...hostEnv } = process.env;
   return {
     ...hostEnv,
+    GATEWAY_VERSION: '1.3.0',
     BIND: '127.0.0.1',
     QUIET: '1',
     LOG_LEVEL: 'error',

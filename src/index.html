@@ -4255,6 +4255,8 @@
   function renderFallback(d){
     const sel = $('fallbackSel');
     sel.textContent = '';
+    // 不支持的模型照样显示并标注，只是禁选——让「为什么列表里没有它」一眼可见。
+    const unsup = new Set(d.unsupported || []);
     const optAuto = document.createElement('option');
     optAuto.value = '';
     optAuto.textContent = '自动（默认）';
@@ -4262,11 +4264,17 @@
     (d.options||[]).forEach(o => {
       const opt = document.createElement('option');
       opt.value = o;
-      opt.textContent = o;
+      opt.textContent = unsup.has(o) ? (o + '（不支持）') : o;
+      opt.disabled = unsup.has(o);
       sel.appendChild(opt);
     });
     sel.value = (d.source === 'ui') ? (d.current||'') : '';
-    $('fallbackNote').textContent = `首选模型：${d.current||'-'} · ${SOURCE_LABEL[d.source]||d.source}`;
+    // 当前值不受支持：既可能出现在候选里被标注（unsup），也可能是 env 指向的未声明/已下架
+    // 模型（不在候选里，只能看服务端给出的 currentSupported）。
+    const curUnsupported = d.currentSupported === false || !!(d.current && unsup.has(d.current));
+    const curText = (d.current || '-') + (curUnsupported ? '（不支持）' : '');
+    $('fallbackNote').textContent = `首选模型：${curText} · ${SOURCE_LABEL[d.source]||d.source}`
+      + (unsup.size ? ` · ${unsup.size} 个模型当前账号池不支持` : '');
   }
   async function loadFallback(){
     try{
@@ -4284,7 +4292,13 @@
         body: JSON.stringify({ model: $('fallbackSel').value }),
       });
       if (r.ok) renderFallback(await r.json());
-      else $('fallbackNote').textContent = '保存失败：未授权';
+      else {
+        const j = await r.json().catch(() => null);
+        const msg = (j && (typeof j.error === 'string' ? j.error : (j.error && j.error.message))) || '';
+        $('fallbackNote').textContent = msg
+          ? `保存失败：${msg}`
+          : '保存失败：未授权';
+      }
     }catch(e){ $('fallbackNote').textContent = '保存失败'; }
     btn.textContent = '保存'; btn.disabled = false;
   };

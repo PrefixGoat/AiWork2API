@@ -56,6 +56,21 @@ function readModelsFromConfigFile(configPath) {
   return [];
 }
 
+/** 模型 ID 的匹配候选：原 ID 在前，带 provider/ 前缀时附上裸模型 ID。 */
+function modelIdCandidates(modelId) {
+  if (modelId == null) return [];
+  const target = String(modelId).trim();
+  if (!target) return [];
+  if (!target.includes('/')) return [target];
+  const bare = target.split('/').pop();
+  return bare && bare !== target ? [target, bare] : [target];
+}
+
+/** 模型 ID 是否命中已知集合（与账号路由同口径：容忍 provider/ 前缀）。 */
+function modelIdMatchesKnown(modelId, knownIds) {
+  return modelIdCandidates(modelId).some((id) => knownIds.has(id));
+}
+
 function readUserIdFromAuthFile(authPath) {
   try {
     if (!fs.existsSync(authPath)) return null;
@@ -172,11 +187,7 @@ class AccountInstance {
   }
 
   supportsModel(modelId) {
-    if (!modelId) return false;
-    const target = String(modelId).trim();
-    if (this.modelIds.has(target)) return true;
-    if (target.includes('/') && this.modelIds.has(target.split('/').pop())) return true;
-    return false;
+    return modelIdMatchesKnown(modelId, this.modelIds);
   }
 
   toJSON(options = {}) {
@@ -460,6 +471,25 @@ class AccountPool {
     return Array.from(ids);
   }
 
+  /** 所有启用账号声明的模型并集（不看运行状态；行形状同 getAllAvailableModels，无 supportedAccounts）。 */
+  getDeclaredModels() {
+    this.reloadIfChanged();
+    const modelMap = new Map();
+    for (const acc of this.accounts.values()) {
+      if (!acc.enabled) continue;
+      for (const m of acc.models) {
+        if (!modelMap.has(m.id)) modelMap.set(m.id, { ...m });
+      }
+    }
+    return Array.from(modelMap.values());
+  }
+
+  /** 是否存在启用账号（区分「有账号但无任何声明」与「完全未挂载账号」）。 */
+  hasEnabledAccounts() {
+    this.reloadIfChanged();
+    return Array.from(this.accounts.values()).some((a) => a.enabled);
+  }
+
   addAccount({ id, name, stateDir, enabled = true }) {
     if (!id || !stateDir) throw new Error('账号 id 与 stateDir 均为必填字段');
     const accId = String(id).trim();
@@ -512,4 +542,6 @@ module.exports = {
   AccountPool,
   readKeyFromEnvFile,
   readModelsFromConfigFile,
+  modelIdCandidates,
+  modelIdMatchesKnown,
 };

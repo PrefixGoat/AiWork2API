@@ -120,15 +120,16 @@ async function startGateway(dataDir, envExtra = {}) {
 function checkVersionModule() {
   console.log('[Test 1] 版本来源、镜像注入与语义化版本工具...');
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.strictEqual(pkg.version, '1.3.0', '本次功能交付版本应为 1.3.0');
+  const version = require('../src/version');
+  assert.strictEqual(version.isValidVersion(pkg.version), true, `package.json 版本号应为合法语义化版本：${pkg.version}`);
+  assert.ok(version.compareSemver(pkg.version, '1.3.0') >= 0, `版本号不得低于软件更新交付基线 1.3.0：${pkg.version}`);
 
   const dockerfile = fs.readFileSync(path.join(ROOT, 'Dockerfile'), 'utf8');
   assert(/COPY\s+package\.json\s+\/app\/package\.json/.test(dockerfile),
     'Dockerfile 必须把 package.json 复制到 /app/package.json，镜像内才能读到版本');
 
-  const version = require('../src/version');
-  assert.strictEqual(version.CURRENT_VERSION, '1.3.0', '当前版本应来自 package.json');
-  assert.strictEqual(version.readPackageVersion(), '1.3.0');
+  assert.strictEqual(version.CURRENT_VERSION, pkg.version, '当前版本应来自 package.json');
+  assert.strictEqual(version.readPackageVersion(), pkg.version);
 
   const norm = version.normalizeReleaseTag;
   for (const tag of ['v1.3.0', 'v0.0.1', 'v10.20.30', 'v1.2.1']) {
@@ -165,7 +166,7 @@ function checkVersionModule() {
   assert.strictEqual(norm('v1.2.1000000000'), null, '超长数字 tag 应被拒绝');
   assert.strictEqual(norm('v1.2.3' + '0'.repeat(40)), null, '超长 tag 应被拒绝');
   assert.ok(version.MAX_VERSION_LENGTH <= 32 && version.MAX_RELEASE_TAG_LENGTH <= 33);
-  console.log('  ✓ 版本 1.3.0 / Dockerfile 注入 / tag 与比较规则 / 统一严格校验 / 长度上限');
+  console.log(`  ✓ 版本 ${pkg.version} / Dockerfile 注入 / tag 与比较规则 / 统一严格校验 / 长度上限`);
 }
 
 function checkUiWiring() {

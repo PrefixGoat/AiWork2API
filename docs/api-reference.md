@@ -38,8 +38,8 @@ x-api-key: <key>            # Anthropic SDK 的标准写法
 | POST | `/v1/responses/compact` | ✓ | 返回 501（压缩格式无法伪造，见 [clients/codex.md](clients/codex.md)） |
 | POST | `/v1/messages` | ✓ | Anthropic Messages 协议（Claude Code 用） |
 | POST | `/v1/messages/count_tokens` | ✓ | 上下文 token 估算（Claude Code 靠它决定何时压缩） |
-| GET | `/api/models` | ✓ | 模型 + **真实计费倍率**（如 `0.2x`） |
-| GET | `/api/usage` | ✓ | 本机 token 统计 + 真实本月用量/额度（全局视图仅管理会话） |
+| GET | `/api/models` | ✓ | 模型 + **真实计费倍率**（如 `0.2x`）；`real` 只反映目录/倍率刷新结果（`{ok, error}`），账单接口故障不影响此字段 |
+| GET | `/api/usage` | ✓ | 本机 token 统计 + 真实本月用量/额度（全局视图仅管理会话）；全局管理视图的 `real` 含合并后的 `ok`/`error` 及分维度 `models_ok`/`models_error`/`billing_ok`/`billing_error`，无全局权限时仅返回 `{ok:false,error:'admin_only'}` |
 | GET | `/api/usage/buckets` | ✓ | 用量账本：按小时/天、账号、模型、凭据分桶的历史（只读，权限同仪表盘） |
 | GET | `/api/keys` | ✓ | 各 Key 的请求数与 token 消耗（管理鉴权，见 ADR-0012） |
 | GET | `/api/balance` | ✓ | 读本地余额/单价与真实用量（旧接口，保留给脚本） |
@@ -49,18 +49,18 @@ x-api-key: <key>            # Anthropic SDK 的标准写法
 | POST | `/api/local-stats/reset` | ✓ | 只重置本机统计，返回 `{ ok, usage }`；不清用量账本 |
 | GET | `/api/dashboard` | ✓ | 部署级只读仪表盘：账号池 / 积分 / 模型 / 本机统计（ADR-0009） |
 | GET | `/api/logs` | ✓ | 最近请求日志（内存环形缓冲 200 条，只收 `/v1/*`）；支持筛选参数，响应带归档状态 |
-| GET | `/api/fallback` | ✓ | 读取接入配置首选模型：`{current, source, options}` |
-| POST | `/api/fallback` | ✓ | 设置接入配置首选模型 `{model}`，空字符串=自动；未知模型 400 + 可用列表 |
+| GET | `/api/fallback` | ✓ | 读取接入配置首选模型：`{current, currentSupported, source, options, supported, unsupported}`；`options` 为模型表与账号池声明的并集，`supported`/`unsupported` 按账号池声明的模型划分（`supported` 为派生字段，三者满足 `supported ⊔ unsupported = options`）；`currentSupported` 表示当前首选模型是否被账号池声明（可不在 `options` 中，如 env 指向已下架模型）；有启用账号但没有模型声明时全部候选视为不支持，完全没有启用账号时不判定（`unsupported` 为空、`currentSupported` 为 `null`）；未显式设置（`source=auto`）时，有启用账号且存在受支持候选则优先 `deepseek-flash`（若受支持），否则取首个受支持候选，不判定或没有受支持候选时回落到 `deepseek-flash` 或候选首项 |
+| POST | `/api/fallback` | ✓ | 设置接入配置首选模型 `{model}`（`model` 须为字符串，空字符串=自动，清空唯一形态是 `{"model":""}`）；请求体为空或不是合法 JSON → 400 `invalid_body`，不是对象 / 缺 `model` / `model` 非字符串 / `model` 为纯空白 → 400 `invalid_shape`；未知模型（`unknown_model`）或账号池不支持的模型（`model_unsupported`）→ 400 `{error:{message,code}}` + `options`/`supported`/`unsupported`；成功响应返回与 GET 相同结构的完整对象（`current`/`currentSupported`/`source`/`options`/`supported`/`unsupported` 均为保存后值）；非 GET/POST 方法返回 405 `method_not_allowed` |
 | GET | `/api/update/status` | ✓ | 软件更新状态：当前版本、开关、最新版本、更新说明、已准备包、操作与执行器心跳（管理权限，`no-store`） |
 | POST | `/api/update/check` | ✓ | 手动检查公开仓正式版 Release；30 秒内复用上次结果（管理权限） |
 | POST | `/api/update/download` | ✓ | 下载并校验当前可更新版本的官方源码包，body `{ "version": "x.y.z" }`（管理权限） |
 | POST | `/api/update/apply` | ✓ | 请求可选更新执行器应用已准备更新，body `{ "version": "x.y.z", "confirm": true }`（管理权限） |
 | POST | `/api/update/rollback` | ✓ | 请求回退到执行器记录的上一版本，body `{ "version": "x.y.z", "confirm": true }`（管理权限） |
 | GET | `/healthz` | ✗ | 纯文本 `ok`，给探活用 |
-| GET | `/status` | ✗ | JSON：运行时长、守护进程状态、登录状态 |
+| GET | `/status` | ✗ | JSON：运行时长、守护进程状态、登录状态；`real_data` 含合并后的 `ok`/`error` 及分维度 `models_ok`/`models_error`/`billing_ok`/`billing_error`、`fetchedAt` |
 | GET | `/` | ✗ | 网页控制台（`PUBLIC_UI=0` 可关闭） |
 
-`/api/dashboard`、`/api/models`、`/api/usage`、`/api/balance` 支持加 `?force=1` 跳过 60 秒缓存，强制刷新上游真实数据；`/api/logs` 与 `/api/usage/buckets` 读的是本地数据，没有缓存参数。
+`/api/dashboard`、`/api/models`、`/api/usage`、`/api/balance` 支持加 `?force=1` 跳过缓存（默认 60 秒，可用 `MODEL_CATALOG_TTL_MS` 覆盖），强制刷新上游真实数据；上游失败后各自进入 30 秒负缓存/退避窗口：目录刷新器（`/api/dashboard`、`/api/fallback`）与真实数据刷新器（`/api/models`、`/api/usage`、`/api/balance`）分别跳过窗口内的非 force 重试；若真实数据刷新因目录失败且目录随后被另一刷新器成功更新，则允许其立即重试一次。`/api/logs` 与 `/api/usage/buckets` 读的是本地数据，没有缓存参数。
 
 ## 软件更新接口
 
@@ -143,7 +143,7 @@ x-api-key: <key>            # Anthropic SDK 的标准写法
 
 三套协议统一执行**严格的显式模型匹配**（ADR-0003）：模型名既不是账号支持的真实模型、也没在别名表里定义，就返回 404。`/v1/chat/completions` 的错误体带 `available` 数组，另两套在 `message` 里指向 `GET /v1/models`。网关绝不静默替换。
 
-这意味着 Claude Code 固定发的 `claude-sonnet-4-5`、Codex 固定发的 `gpt-6.1-sol` 都会 404，除非配好别名。早期版本曾把认不出的 `claude-*` 回落到 `ANTHROPIC_FALLBACK_MODEL`，ADR-0003 已废除该行为；现在这个变量只被 `/api/fallback`、仪表盘展示和生成接入配置时的模型选择读取，不参与请求解析，默认值是 `deepseek-flash` 或模型表首项，不是 `automodel`。
+这意味着 Claude Code 固定发的 `claude-sonnet-4-5`、Codex 固定发的 `gpt-6.1-sol` 都会 404，除非配好别名。早期版本曾把认不出的 `claude-*` 回落到 `ANTHROPIC_FALLBACK_MODEL`，ADR-0003 已废除该行为；现在这两个变量（优先级 `FALLBACK_MODEL` > `ANTHROPIC_FALLBACK_MODEL`，来源标记分别为 `env:FALLBACK_MODEL` / `env:ANTHROPIC_FALLBACK_MODEL`）只被 `/api/fallback`、`/status` 和生成接入配置时的模型选择读取，不参与请求解析，自动选择在有启用账号时优先账号池声明支持的模型（`deepseek-flash` 受支持时优先，否则首个受支持候选），不判定或没有受支持候选时回落到 `deepseek-flash` 或候选首项，不是 `automodel`。首选模型写入会拒绝账号池不支持的模型（`model_unsupported`；完全没有启用账号时不判定、不拒绝）；它只影响展示与接入配置默认选择，不改变请求路由。
 
 ### 管理模型别名
 

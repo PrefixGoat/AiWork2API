@@ -195,7 +195,7 @@ process.on('unhandledRejection', (e) => rejections.push(e));
 const closer = inline.lastIndexOf('})();');
 assert(closer > 0, '找不到内联脚本的 IIFE 结尾');
 const patched = inline.slice(0, closer)
-  + '\n;globalThis.__probe = { COPY_FORMATS, formatById, pickModel, maskKey, maskContext, loadFormatChoice, saveFormatChoice, renderKeyCard,'
+  + '\n;globalThis.__probe = { COPY_FORMATS, formatById, pickModel, maskKey, maskContext, loadFormatChoice, saveFormatChoice, renderKeyCard, renderFallback,'
   + ' resetToasts: () => { TOAST_QUEUE.length = 0; TOAST_BUSY = false; } };\n'
   + inline.slice(closer);
 
@@ -289,13 +289,13 @@ const CTX = {
   assert.strictEqual(parsed.model, 'automodel', '模型列表为空时 model 退回 automodel');
 }
 
-// ---- 5. 模型挑选：回落模型优先，不在清单里取第一个，清单为空用 automodel ----
+// ---- 5. 模型挑选：首选模型优先，不在清单里取第一个，清单为空用 automodel ----
 {
   const pick = probe.pickModel;
   assert.strictEqual(typeof pick, 'function', '缺少模型挑选函数 pickModel');
-  assert.strictEqual(pick('deepseek-flash', ['deepseek-flash', 'x']), 'deepseek-flash', '回落模型在清单里时应直接用它');
-  assert.strictEqual(pick('not-in-list', ['a', 'b']), 'a', '回落模型不在该凭据可调范围内时取清单第一个');
-  assert.strictEqual(pick('', ['a', 'b']), 'a', '没读到回落模型时取清单第一个');
+  assert.strictEqual(pick('deepseek-flash', ['deepseek-flash', 'x']), 'deepseek-flash', '首选模型在清单里时应直接用它');
+  assert.strictEqual(pick('not-in-list', ['a', 'b']), 'a', '首选模型不在该凭据可调范围内时取清单第一个');
+  assert.strictEqual(pick('', ['a', 'b']), 'a', '没读到首选模型时取清单第一个');
   assert.strictEqual(pick('deepseek-flash', []), 'automodel', '清单为空时退回 automodel');
   assert.strictEqual(pick(null, null), 'automodel', '清单缺失也不能抛错');
 }
@@ -368,7 +368,11 @@ const CTX = {
   assert(/localStorage\.getItem\(COPY_FORMAT_STORAGE_KEY\)/.test(REGION), '读格式选择必须走 aw_copy_fmt');
   assert(/localStorage\.setItem\(COPY_FORMAT_STORAGE_KEY/.test(REGION), '写格式选择必须走 aw_copy_fmt');
 
-  assert(/maskContext\(/.test(REGION_CODE), '预览必须走掩码后的 ctx');
+  // 预览必须把掩码后的 ctx 真正传给 format（断言调用点，不能只匹配 maskContext 的定义）
+  assert(/pre\.textContent = formatById\(sel\.value\)\.format\(maskContext\(ctx\)\)/.test(REGION_CODE),
+    '预览必须走 format(maskContext(ctx)) 生成掩码输出');
+  assert(!/pre\.textContent[^\n]*format\(ctx\)/.test(REGION_CODE), '预览不得把真 ctx 交给 format');
+  assert(/btnPreview\.onclick = async/.test(REGION_CODE), '预览按钮应有展开/收起点击处理');
   assert(/pre\.textContent = ''/.test(REGION_CODE), '折叠预览时必须清空内容，不能只是藏起来');
   assert(/pre\.hidden = true/.test(REGION_CODE), '预览默认折叠');
   assert(/title = '凭据已撤销/.test(REGION_CODE), '已撤销的凭据要在按钮上说明原因');
@@ -378,7 +382,7 @@ const CTX = {
   // 预览只能从掩码 ctx 生成：真 ctx 只允许进复制路径。
   const copyCall = REGION_CODE.indexOf('copyText(');
   assert(copyCall > -1, '复制按钮必须走统一入口 copyText');
-  assert(REGION_CODE.indexOf('format(ctx)') > -1 || /format\(ctx\)/.test(REGION_CODE), '复制路径应把真 ctx 交给 format');
+  assert(/copyText\(fmt\.format\(ctx\)\)/.test(REGION_CODE), '复制路径应把真 ctx 交给 format');
 }
 
 // ---- 10. 静态：renderKeyCard 只多了一行调用，行结构原样 ----
@@ -493,11 +497,125 @@ async function behavioral() {
     assert.strictEqual(fetchCalls.filter((c) => c.url === '/api/admin/keys/key_none/token').length, 1,
       '无账号权限时同样只应取一次明文');
   }
+
+  // ---- 13b. 预览：展开时显示掩码 Key（不含明文），收起时清空内容 ----
+  {
+    resetFlow();
+    routeFetch({
+      '/api/admin/keys/key_cfg/token': () => ({ ok: true, status: 200, json: async () => ({ ok: true, token: 'sk-plain-cfg' }) }),
+      '/v1/models': () => ({ ok: true, status: 200, json: async () => ({ object: 'list', data: [{ id: 'deepseek-flash' }] }) }),
+      '/api/fallback': () => ({ ok: true, status: 200, json: async () => ({ current: 'deepseek-flash' }) }),
+    });
+    const card = probe.renderKeyCard(makeKey('key_cfg'));
+    const wrap = findFirst(card, 'key-cfg-wrap');
+    const pre = findFirst(wrap, 'key-cfg-preview');
+    const toggle = findFirst(wrap, 'key-cfg-toggle');
+    assert(pre && toggle, '卡片里应有预览区与预览按钮');
+    assert.strictEqual(pre.hidden, true, '预览默认折叠');
+    await toggle.click();
+    assert.strictEqual(pre.hidden, false, '点击预览后应展开');
+    assert(pre.textContent.includes('sk-pla…-cfg'),
+      `预览应显示掩码 Key，实际「${pre.textContent.slice(0, 120)}」`);
+    assert(!pre.textContent.includes('sk-plain-cfg'), '预览绝不能泄露明文 Key');
+    await toggle.click();
+    assert.strictEqual(pre.hidden, true, '再次点击应收起');
+    assert.strictEqual(pre.textContent, '', '收起后必须清空预览内容');
+  }
+
+  // ---- 14. 首选模型下拉：不支持的模型显示并标注、禁选、计数 ----
+  {
+    resetFlow();
+    probe.renderFallback({
+      current: 'deepseek-flash', source: 'auto',
+      options: ['deepseek-flash', 'glm-5.4', 'kimi-k3'],
+      supported: ['deepseek-flash', 'glm-5.4'], unsupported: ['kimi-k3'],
+    });
+    const sel = document.getElementById('fallbackSel');
+    const optOf = (v) => sel.children.find((o) => o.value === v);
+    assert.strictEqual(optOf('kimi-k3').textContent, 'kimi-k3（不支持）', '不支持的模型必须标注');
+    assert.strictEqual(optOf('kimi-k3').disabled, true, '不支持的模型必须禁选');
+    assert.strictEqual(optOf('glm-5.4').textContent, 'glm-5.4', '受支持的模型不标注');
+    assert.strictEqual(optOf('glm-5.4').disabled, false);
+    assert.strictEqual(optOf('glm-5.4').value, 'glm-5.4', '选项值保持模型 ID 原样');
+    const note = document.getElementById('fallbackNote').textContent;
+    assert(/1 个模型当前账号池不支持/.test(note), `注释行应带不支持计数，实际「${note}」`);
+    // 旧状态遗留：当前值本身不受支持时也要在回显里点明（保存会被服务端拒绝也看得懂）
+    probe.renderFallback({
+      current: 'kimi-k3', source: 'ui',
+      options: ['deepseek-flash', 'kimi-k3'], supported: ['deepseek-flash'], unsupported: ['kimi-k3'],
+    });
+    assert(/首选模型：kimi-k3（不支持）/.test(document.getElementById('fallbackNote').textContent),
+      '当前值不受支持时回显必须标注');
+    // 当前值不在候选里（env 指向已下架/未声明模型）：只能靠 currentSupported 标注
+    probe.renderFallback({
+      current: 'retired-model', currentSupported: false, source: 'env:FALLBACK_MODEL',
+      options: ['deepseek-flash'], supported: ['deepseek-flash'], unsupported: [],
+    });
+    assert(/首选模型：retired-model（不支持）/.test(document.getElementById('fallbackNote').textContent),
+      'current 不在候选里时也必须按 currentSupported 标注不支持');
+    // 不判定（currentSupported 为 null，零账号部署）：不标注
+    probe.renderFallback({
+      current: 'retired-model', currentSupported: null, source: 'env:FALLBACK_MODEL',
+      options: [], supported: [], unsupported: [],
+    });
+    assert(/首选模型：retired-model ·/.test(document.getElementById('fallbackNote').textContent),
+      '不判定时不得标注不支持');
+  }
+
+  // ---- 15. 首选模型保存失败：透出服务端错误（对象形状），不再一律说未授权 ----
+  {
+    resetFlow();
+    // 先渲染出选项（真实浏览器里 select.value 不在 options 内会归 ''），再选不支持的模型
+    probe.renderFallback({
+      current: 'deepseek-flash', source: 'auto',
+      options: ['deepseek-flash', 'kimi-k3'], supported: ['deepseek-flash'], unsupported: ['kimi-k3'],
+    });
+    document.getElementById('fallbackSel').value = 'kimi-k3';
+    routeFetch({
+      '/api/fallback': () => ({
+        ok: false, status: 400,
+        json: async () => ({ error: { message: '模型 "kimi-k3" 当前账号池不支持', code: 'model_unsupported' } }),
+      }),
+    });
+    await document.getElementById('btnSaveFallback').onclick();
+    assert.strictEqual(document.getElementById('fallbackNote').textContent,
+      '保存失败：模型 "kimi-k3" 当前账号池不支持', '保存失败必须透出服务端具体原因');
+    const postBody = JSON.parse(fetchCalls.find((c) => c.url === '/api/fallback').opts.body);
+    assert.strictEqual(postBody.model, 'kimi-k3', 'POST body 必须取自下拉所选值');
+    const btn = document.getElementById('btnSaveFallback');
+    assert.strictEqual(btn.disabled, false, '保存失败后按钮必须复位');
+    assert.strictEqual(btn.textContent, '保存');
+  }
+
+  // ---- 16. 保存成功：用响应回显保存后的 current/source ----
+  {
+    resetFlow();
+    probe.renderFallback({
+      current: 'deepseek-flash', source: 'auto',
+      options: ['deepseek-flash', 'glm-5.4'], supported: ['deepseek-flash', 'glm-5.4'], unsupported: [],
+    });
+    document.getElementById('fallbackSel').value = 'glm-5.4';
+    routeFetch({
+      '/api/fallback': () => ({
+        ok: true, status: 200,
+        json: async () => ({
+          current: 'glm-5.4', currentSupported: true, source: 'ui',
+          options: ['deepseek-flash', 'glm-5.4'], supported: ['deepseek-flash', 'glm-5.4'], unsupported: [],
+        }),
+      }),
+    });
+    await document.getElementById('btnSaveFallback').onclick();
+    const patchBody = JSON.parse(fetchCalls.find((c) => c.url === '/api/fallback').opts.body);
+    assert.strictEqual(patchBody.model, 'glm-5.4', 'POST body 必须取自下拉所选值');
+    const note = document.getElementById('fallbackNote').textContent;
+    assert(/首选模型：glm-5.4 · 当前由本面板设置/.test(note),
+      `保存成功必须回显保存后的 current/source，实际「${note}」`);
+  }
 }
 
 behavioral().then(() => {
   finish();
-  console.log('ok - 接入配置复制：JSON 档口径、格式表可追加、掩码边界、复制只取一次明文、无模型提示');
+  console.log('ok - 接入配置复制：JSON 档口径、格式表可追加、掩码边界、复制只取一次明文、无模型提示、首选模型标注与保存回显');
 }).catch((err) => {
   console.error('测试失败:', err.message);
   process.exit(1);

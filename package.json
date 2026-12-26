@@ -1,6 +1,6 @@
 {
   "name": "aiwork-gateway",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "AiWork Gateway - Local multi-account reverse proxy and protocol adapter",
   "scripts": {
